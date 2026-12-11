@@ -1,7 +1,7 @@
 """Atomic release selection; installed releases are never overwritten or removed."""
 import argparse, fcntl, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
-VERSION='1.12.8'
+VERSION='1.12.9'
 
 def base(): return Path.home()/'.forge'
 def global_config():

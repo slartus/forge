@@ -103,6 +103,24 @@ def role_labels(planning=False, final=False):
     if final: return {'executor': 'FINAL EXECUTOR', 'reviewer': 'FINAL REVIEWER'}
     return {'executor': 'EXECUTOR', 'reviewer': 'REVIEWER'}
 
+
+def implementation_review(final_step):
+    scope = (
+        'На финальном ревью сопоставь исходную задачу и согласованный план со всеми изменениями задачи. '
+        'Проверь также файлы предыдущих этапов, даже если на финальном этапе они не менялись. '
+        'Для поиска изменений используй diff, список новых файлов и отчёты принятых этапов. '
+        'Сверь итоговый отчёт с фактическим кодом и результатами проверок.'
+        if final_step else
+        'Проверь код и diff текущего этапа, включая новые файлы, и проследи затронутые вызовы до точки входа.'
+    )
+    return f'''
+{scope}
+Проверь реализацию независимо от списка критериев этапа:
+- Найди реальные потребители новых свойств, функций, параметров и конфигурации. Это касается и объявлений, прямо указанных в плане. Учитывай публичные контракты и неявное использование через фреймворк, регистрацию или генерацию кода. Если применение неочевидно, установи его по исходникам, конфигурации или контракту.
+- Проверь, что изменённый путь достижим через обычную точку входа, а затронутые вызывающие места и прежние поддерживаемые данные по-прежнему работают. Для изменённых веток проверь граничные значения и ошибки, включая частичное выполнение и повторный запуск, где это применимо.
+- Проверь, что тесты подтверждают изменённое поведение наблюдаемыми результатами и способны поймать регрессию. Сверь заявленные проверки с доступными результатами и укажи непроверенные сценарии.
+При подтверждённом дефекте, включая новое неиспользуемое объявление без обоснованного контракта, верни CHANGES_REQUESTED. Укажи файл, объявление или сценарий и требуемое исправление.'''
+
 def checkpoint(root, folder, runs):
     # Private temporary Git index: snapshot tracked and nonignored untracked files,
     # excluding runner history. Never modifies the real index or creates commits.
@@ -874,7 +892,8 @@ def main():
                             state['current']['feedback']=feedback; save()
                             continue
                     review_notes = user_prompt + '\nПроверь, что каждое замечание учтено, прежде чем вернуть APPROVED.' if notes else ''
-                    v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты; для реализации проверь код и git diff, включая новые файлы. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.' + review_notes)
+                    implementation_checks = '' if a.planning else implementation_review(final_step)
+                    v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + implementation_checks + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.' + review_notes)
                     if v['status'] == 'BLOCKED': raise RuntimeError(v['summary'])
                     with nullcontext() if a.planning else feedback_lock(runs):
                         if not a.planning and step_feedback(feedback_path) != notes:

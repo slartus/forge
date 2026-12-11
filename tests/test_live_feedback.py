@@ -111,9 +111,17 @@ class LiveFeedbackTests(unittest.TestCase):
         for _, prompt in launches[1:]:
             self.assertIn('Correct empty input', prompt)
         self.assertNotIn('Check the return type', launches[2][1])
+        self.assertIn('Найди реальные потребители новых свойств', launches[2][1])
+        self.assertNotIn('Найди реальные потребители новых свойств', launches[3][1])
         for _, prompt in launches[3:]:
             self.assertIn('Check the return type', prompt)
             self.assertIn('Add a regression test', prompt)
             self.assertLess(prompt.index('Correct empty input'), prompt.index('Check the return type'))
             self.assertLess(prompt.index('Check the return type'), prompt.index('Add a regression test'))
         self.assertEqual(json.loads(self.statefile.read_text())['accepted'], ['01'])
+
+    def test_final_review_includes_previously_accepted_changes(self):
+        instructions = engine.implementation_review(final_step=True)
+        self.assertIn('Проверь также файлы предыдущих этапов', instructions)
+        self.assertIn('Найди реальные потребители новых свойств', instructions)
+        self.assertIn('Сверь итоговый отчёт', instructions)
