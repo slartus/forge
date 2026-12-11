@@ -263,11 +263,25 @@ For deterministic execution, configure trusted commands explicitly in `.forge/en
 
 Commands run directly as argv, without shell expansion, in the project root. Only configure trusted commands: this runner is not an OS sandbox and does not apply OpenCode permissions to these explicitly configured commands. Step checks without `steps` run at every non-final step. Final checks run at the final integration step. Logs and measured exit codes are stored in `runs/NN/quality-*/QUALITY_GATES.json`. Required failures return to executor within the existing review limit; unavailable commands, timeout and required manual checks block. Omit `argv` to declare a manual check (required manual checks block until the project owner changes the configuration; no manual attestation UI yet). Optional failures are visible to the reviewer. `off` disables FORGE-specific gates, not project requirements.
 
+Set `kind` to `fixer` for commands authorized to edit source, and to `validator` for checks that must leave source unchanged. Existing gates and discovered Gradle checks default to `validator`. Within each attempt, FORGE runs fixers in configuration order, then validators on the resulting files, then independent review with both sets of results. Required fixer failures prevent validation and review of that attempt. These roles describe the contract of each trusted command; the runner uses the same process permissions for both.
+
+Use `changedPaths` to match one or more case-sensitive globs against Git paths relative to the project root. In these globs, `*` can cross directory boundaries, so `module/src/*.kt` covers nested Kotlin files under that directory. Step gates compare against the start-of-step snapshot, including untracked files. Final gates and standalone `quality run` / `quality preview` compare against HEAD and include nonignored untracked files. Validators use the paths after fixers run. With no matches, the gate records `NOT_APPLICABLE`, which is excluded from required failures.
+
+For file-aware tools, place the standalone token `{changedFiles}` in `argv`. FORGE expands it into separate `./`-prefixed arguments for matching existing regular files. Deleted paths can trigger a gate without the token. To keep lint scoped to one file, use a command that accepts file arguments, such as a project-owned wrapper around a file-aware formatter or linter. A path condition alone only controls whether a command runs; a Gradle lint task still uses its configured scope.
+
+```sh
+forge quality add kotlin-format --kind fixer --stage step --changed-paths 'module/src/*.kt' --command './tools/format-kotlin {changedFiles}'
+forge quality add kotlin-check --kind validator --stage step --changed-paths 'module/src/*.kt' --command './tools/check-kotlin {changedFiles}'
+forge quality preview --step 02
+```
+
+Replace the example wrapper paths with actual project commands. `forge quality preview --final` previews final gates. Use `forge quality edit ID --changed-paths` to clear the path condition after removing the file token from the command.
+
 Automatic discovery is prompt-based: no automatic execution of model-generated commands, no machine verification of unconfigured checks, no structured per-check attestation for agent-run checks yet. Previously accepted steps are not reopened. No additional LLM agent or dependency. Existing reviewer Bash policy unchanged.
 
 ### v1.10.2 — Quality CLI
 
-`forge quality init` proposes recognized npm scripts without executing them; confirmation saves candidates. Gradle/CI discovery is not implemented: add exact commands manually. `forge quality list` shows effective config; edits save a project-local snapshot of the effective gates, preserving unrelated settings. `forge quality add unit --type unit --command './gradlew :module:test'`, `forge quality edit unit --stage step --steps 02 05`, `forge quality remove unit`, `forge quality run --step 02`, `forge quality run --final`, `forge quality status`. Use `--yes` for explicit noninteractive run/init/remove. Commands are trusted and run without a shell. `/quality` is available in interactive mode. Standalone runs do not approve task steps. No new dependencies.
+`forge quality init` proposes recognized npm scripts without executing them; confirmation saves candidates. `forge quality list` shows effective config; edits save a project-local snapshot of the effective gates, preserving unrelated settings. `forge quality add unit --type unit --command './gradlew :module:test'`, `forge quality edit unit --stage step --steps 02 05`, `forge quality remove unit`, `forge quality run --step 02`, `forge quality run --final`, `forge quality status`. Use `--yes` for explicit noninteractive run/init/remove. Commands are trusted and run without a shell. `/quality` is available in interactive mode. Standalone runs do not approve task steps. No new dependencies.
 
 ## v1.10.2 — explicit project setup and permission diagnostics
 

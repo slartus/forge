@@ -46,9 +46,15 @@ def discover_gradle(root, task_file=None):
     if result.returncode: raise ValueError('Gradle discovery failed: '+text[-2000:])
     return catalog(root,text)
 
-def changed(root, baseline='HEAD'):
-    def git(*args): return subprocess.check_output(['git',*args],cwd=root).decode(errors='surrogateescape').split('\0')
-    return sorted(set(git('diff','--name-only','-z',baseline,'--')+git('ls-files','--others','--exclude-standard','-z'))-{''})
+def changed(root, baseline='HEAD', snapshot=None):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root).decode(errors='surrogateescape').split('\0')
+
+    refs = [baseline, snapshot] if snapshot else [baseline]
+    paths = git('diff', '--name-only', '--no-renames', '-z', *refs, '--')
+    if snapshot is None:
+        paths += git('ls-files', '--others', '--exclude-standard', '-z')
+    return sorted({path for path in paths if path and not path.startswith('.forge/')})
 
 def select(registry, paths, final=False):
     selected=set(); gaps=[]
@@ -92,6 +98,10 @@ def effective(cfg,root,paths,final):
     require_fresh_catalog(cfg, root)
     checks,gaps=select(registry,paths,final)
     result=dict(cfg,checks=list(cfg['checks']))
-    existing={tuple(c.get('argv') or []) for c in result['checks'] if c.get('stage','final')==('final' if final else 'step')}
+    existing = {
+        tuple(c.get('argv') or []) for c in result['checks']
+        if c.get('stage', 'final') == ('final' if final else 'step')
+        and c.get('kind', 'validator') == 'validator' and not c.get('changedPaths')
+    }
     result['checks'].extend(c for c in checks if tuple(c['argv']) not in existing)
     return result,gaps

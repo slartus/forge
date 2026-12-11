@@ -5,8 +5,9 @@ import fcntl
 import json
 import shlex
 import uuid
+from functools import lru_cache
 from pathlib import Path
-from quality_gates import validate, run, failures
+from quality_gates import validate, run, failures, resolve, selected_checks
 
 
 def discover(root):
@@ -39,8 +40,15 @@ def cli(root, args, ask=input):
         if name in ('add','edit','remove'): q.add_argument('id')
         if name in ('add','edit'):
             q.add_argument('--type'); q.add_argument('--stage',choices=['step','final']); q.add_argument('--steps',nargs='+'); q.add_argument('--timeout',type=int); q.add_argument('--optional',action='store_true'); q.add_argument('--required',action='store_true'); q.add_argument('--command'); q.add_argument('--manual',action='store_true')
+            q.add_argument('--kind', choices=['fixer', 'validator'],
+                           help='Fixers may edit code; validators check the post-fixer result (default: validator)')
+            q.add_argument('--changed-paths', nargs='*', metavar='GLOB',
+                           help='Run only for matching changed paths; use {changedFiles} as a command argument to pass matching files. Pass no globs to clear.')
         if name in ('discover','refresh','configure'): q.add_argument('--tasks-file')
-        if name=='preview': q.add_argument('--final',action='store_true')
+        if name=='preview':
+            stage = q.add_mutually_exclusive_group()
+            stage.add_argument('--final', action='store_true')
+            stage.add_argument('--step', metavar='NN')
         if name in ('init','run','remove','configure'): q.add_argument('--yes',action='store_true')
         if name=='run': q.add_argument('--id'); q.add_argument('--step'); q.add_argument('--final',action='store_true')
     a=p.parse_args(args)
@@ -59,8 +67,19 @@ def cli(root, args, ask=input):
             from quality_discovery import discover_gradle, effective, changed
             cache=base/'quality/catalog.json'
             if a.action=='preview':
-                resolved,gaps=effective(cfg,root,changed(root),a.final)
-                print(json.dumps({'checks':resolved['checks'],'uncovered':gaps},ensure_ascii=False,indent=2)); return 0
+                @lru_cache(maxsize=1)
+                def paths():
+                    return changed(root)
+
+                if a.step and not __import__('re').fullmatch(r'\d{2}', a.step):
+                    raise ValueError('Use two-digit step')
+                resolved, gaps = cfg, []
+                if cfg['mode'] == 'auto' and cfg.get('gradleDiscovery'):
+                    resolved, gaps = effective(cfg, root, paths(), a.final)
+                checks = selected_checks(resolved, a.step or '', a.final)
+                preview = [dict(check, selection=resolve(check, root, paths)) for check in checks]
+                print(json.dumps({'checks': preview, 'uncovered': gaps}, indent=2))
+                return 0
             if a.action=='configure' and not a.tasks_file and cache.exists():
                 found=json.loads(cache.read_text())
                 from quality_discovery import fingerprint
@@ -90,15 +109,29 @@ def cli(root, args, ask=input):
         if a.action=='run':
             if a.step and a.final: raise ValueError('Choose --step or --final')
             if a.step and not __import__('re').fullmatch(r'\d{2}',a.step): raise ValueError('Use two-digit step')
-            if cfg.get('gradleDiscovery'):
+            def matching(config):
+                return [check for check in selected_checks(config, a.step or '', not a.step)
+                        if not a.id or check['id'] == a.id]
+
+            def validator_config(paths):
+                resolved, gaps = effective(cfg, root, paths(), not a.step)
+                print('Uncovered: ' + json.dumps(gaps))
+                return dict(resolved, checks=matching(resolved))
+
+            resolved = cfg
+            discover_validators = cfg['mode'] == 'auto' and cfg.get('gradleDiscovery')
+            if discover_validators:
                 from quality_discovery import effective, changed
-                cfg,gaps=effective(cfg,root,changed(root),not a.step); checks=cfg['checks']; print('Uncovered: '+json.dumps(gaps))
-            selected=[c for c in checks if (not a.id or c['id']==a.id) and c.get('stage','final')==('step' if a.step else 'final') and (not c.get('steps') or a.step in c['steps'])]
-            if cfg['mode']=='off' or not selected: raise ValueError('No enabled matching checks')
+                resolved, _ = effective(cfg, root, changed(root), not a.step)
+            selected = matching(resolved)
+            if not selected: raise ValueError('No enabled matching checks')
             print(json.dumps(selected,ensure_ascii=False,indent=2))
-            if not a.yes and ask('Execute trusted commands? [y/N] ').lower()!='y': return 0
-            cfg['checks']=selected; path,rows=run(cfg,root,base/'quality-runs'/uuid.uuid4().hex,a.step or '',not a.step)
-            print(path); print(json.dumps(rows,ensure_ascii=False,indent=2)); return int(bool(failures(rows)))
+            if not a.yes and ask('Execute trusted commands (fixers may edit code)? [y/N] ').lower()!='y': return 0
+            path, rows = run(
+                dict(cfg, checks=matching(cfg)), root, base/'quality-runs'/uuid.uuid4().hex,
+                a.step or '', not a.step, validators=validator_config if discover_validators else None,
+            )
+            print(path); print(json.dumps(rows,indent=2)); return int(bool(failures(rows)))
         existing=next((c for c in checks if c['id']==a.id),None)
         if a.action=='remove':
             if existing is None: raise ValueError('Unknown gate')
@@ -109,7 +142,8 @@ def cli(root, args, ask=input):
         if a.command is not None and a.manual or a.optional and a.required: raise ValueError('Conflicting options')
         if a.action=='add' and a.command is None and not a.manual:
             a.command=ask('Command (empty for manual check): ').strip() or None
-        for key,val in [('type',a.type),('stage',a.stage),('steps',a.steps),('timeoutSeconds',a.timeout)]:
+        for key,val in [('type',a.type),('stage',a.stage),('steps',a.steps),('timeoutSeconds',a.timeout),
+                        ('kind',a.kind),('changedPaths',a.changed_paths)]:
             if val is not None: c[key]=val
         if a.stage=='final' and a.steps is None: c.pop('steps',None)
         if a.optional or a.required: c['required']=a.required

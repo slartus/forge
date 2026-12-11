@@ -887,14 +887,32 @@ def main():
                         validation_prompt = '\nMechanical checks already performed by FORGE: '+json.dumps(evidence,ensure_ascii=True)+'\nDo not repeat file discovery, numbering, audit byte comparison, progress or Git status checks. Null means unavailable, not passed. Independently review semantic coverage, architecture, acceptance criteria and changed factual claims.'
                     gate_failures = []
                     if not a.planning and c['qualityGates']['mode'] == 'auto' and (c['qualityGates']['checks'] or c['qualityGates'].get('gradleDiscovery')):
+                        from quality_discovery import changed, effective
+
                         gate_cfg=c['qualityGates']
-                        if gate_cfg.get('gradleDiscovery'):
-                            from quality_discovery import effective, changed
-                            gate_cfg,gaps=effective(gate_cfg,root,changed(root, 'HEAD' if final_step else baseline or 'HEAD'),final_step)
+                        gaps = []
+
+                        def gate_paths():
+                            if final_step or not baseline:
+                                return changed(root)
+                            with tempfile.TemporaryDirectory() as tmp:
+                                snapshot = checkpoint(root, Path(tmp), runs)
+                            return changed(root, baseline, snapshot)
+
+                        def validator_config(paths):
+                            resolved, uncovered = effective(gate_cfg, root, paths(), final_step)
+                            gaps.extend(uncovered)
+                            return resolved
+
+                        evidence_path, gate_rows = quality_gates.run(
+                            gate_cfg, root, folder / ('quality-' + uuid.uuid4().hex[:12]), n, final_step,
+                            changed_paths=gate_paths,
+                            validators=validator_config if gate_cfg.get('gradleDiscovery') else None,
+                        )
+                        if gaps:
                             validation_prompt += '\nUncovered automatic Gradle checks (review applicability; not passed): '+json.dumps(gaps,ensure_ascii=False)
-                        evidence_path, gate_rows = quality_gates.run(gate_cfg, root, folder / ('quality-' + uuid.uuid4().hex[:12]), n, final_step)
                         gate_failures = quality_gates.failures(gate_rows)
-                        validation_prompt += '\nFORGE quality evidence: '+str(evidence_path)+' '+json.dumps(gate_rows,ensure_ascii=False)
+                        validation_prompt += '\nFORGE quality evidence: '+str(evidence_path)+' '+json.dumps(gate_rows)
                         print('[QUALITY] '+', '.join(r['id']+': '+r['status'] for r in gate_rows),flush=True)
                         if any(r['status'] in ('BLOCKED','MANUAL_REQUIRED') for r in gate_failures):
                             raise RuntimeError('Required quality gate unavailable; see '+str(evidence_path))
