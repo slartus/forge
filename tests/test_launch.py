@@ -20,3 +20,6 @@ class LaunchTests(unittest.TestCase):
     def test_continue(self):
         with patch('forge.main',return_value=0) as main:
             launch([self.tmp.name,'--continue']); main.assert_called_once_with(['resume','--latest'])
+    def test_resume_alias(self):
+        with patch('forge.main',return_value=0) as main:
+            launch([self.tmp.name,'--resume']); main.assert_called_once_with(['resume'])

@@ -13,7 +13,7 @@ HELP = f'''FORGE v{VERSION} — команды и примеры
   /tasks               Список задач проекта
   /sessions            ID задач FORGE и пути по всем зарегистрированным проектам
   /recover [ID]        Восстановить проверенный план без модели
-  /resume [ID]         Продолжить задачу; без ID — выбор из списка
+  /resume [ID]         Без ID — выбрать незавершённую задачу проекта
   /plan [ID]           Показать план и этапы
   /status [ID]         Статус выполнения
   forge status [ID] --watch  Наблюдение каждые 5 секунд (Ctrl+C — выход)
@@ -46,7 +46,8 @@ QUALITY GATES
   forge --file task.md          Задача из файла
   forge --plan-only --task "Fix build"
   forge --continue              Последняя изменённая задача
-  forge --resume                Выбор задачи
+  forge resume                  Незавершённые задачи, шаг и дата изменения PROGRESS.md
+  forge --resume                То же меню выбора
   forge sessions                Все зарегистрированные сессии FORGE
   forge -C /path/project sessions --register   Добавить существующий проект в список
   forge recover ID             Восстановить план без модели

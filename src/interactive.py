@@ -1,7 +1,8 @@
 from version_manager import VERSION, global_config
 """Interactive foreground shell; engine retains ownership of execution and state."""
-import json, os, shlex, subprocess, sys
+import json, os, re, shlex, subprocess, sys
 from contextvars import ContextVar
+from datetime import datetime
 
 _reader = ContextVar("forge_reader", default=None)
 def can_prompt(): return os.environ.get("FORGE_UNATTENDED")!="1" and (_reader.get() is not None or sys.stdin.isatty())
@@ -142,6 +143,68 @@ def choose_task(items, ask):
     v=ask('Task number (empty cancels): ').strip()
     return items[int(v)-1] if v.isdigit() and 1<=int(v)<=len(items) else None
 
+def resume_details(task):
+    redirect = task/'WORKSPACE_REDIRECT.json'
+    if redirect.exists():
+        task = Path(json.loads(redirect.read_text())['root'])/'.forge'/task.name
+        if not task.is_dir():
+            return 'Рабочая копия недоступна · PROGRESS.md: —'
+    plan = task
+    steps = sorted(plan.glob('steps/[0-9][0-9]-step.md'))
+    planning = not steps and not (task/'PROGRESS.md').is_file()
+    if planning:
+        progress = max(task.glob('planning/*/PROGRESS.md'),
+                       key=lambda p: p.stat().st_mtime_ns, default=None)
+        if progress is not None:
+            plan = progress.parent
+    progress = plan/'PROGRESS.md'
+    try:
+        with progress.open() as stream:
+            modified = datetime.fromtimestamp(os.fstat(stream.fileno()).st_mtime)
+            content = stream.read()
+    except FileNotFoundError:
+        modified, content = None, ''
+    header = re.search(r'^Текущий шаг:\s*(\d{2}|—)\.\s*Статус:\s*(\w+)', content, re.M)
+    statefile = plan/'runs/state.json'
+    state = json.loads(statefile.read_text()) if statefile.is_file() else {}
+    current = (state.get('current') or {}).get('step')
+    if not planning:
+        pending = [step.name[:2] for step in steps if step.name[:2] not in state.get('accepted', [])]
+        if steps and state and not current and not pending:
+            return None
+        if not state and header and header[2] == 'COMPLETED':
+            return None
+        next_step = next(iter(pending), None)
+        reported_step = header[1] if header and header[1] != '—' else None
+        step = current or (next_step if state else reported_step) or next_step or '—'
+        label = f'Шаг {step}'
+    else:
+        step = current or (header[1] if header and header[1] != '—' else None)
+        label = f'Планирование, шаг {step}' if step else 'Планирование'
+    date = modified.strftime('%Y-%m-%d %H:%M:%S') if modified else '—'
+    return f'{label} · PROGRESS.md: {date}'
+
+def choose_unfinished(items):
+    choices = []
+    for task in items:
+        try:
+            details = resume_details(task)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            details = 'Прогресс недоступен · PROGRESS.md: —'
+        if details is not None:
+            choices.append(task)
+            print(f'{len(choices)}. {task.name} · {details}')
+    if not choices:
+        print('В проекте нет незавершённых задач.')
+        return None
+    if not can_prompt():
+        raise ValueError('Укажите ID задачи: forge resume ID')
+    try:
+        value = read_prompt('Номер задачи (Enter — отмена): ').strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    return next((task for i, task in enumerate(choices, 1) if str(i) == value), None)
+
 def shell(run, ask=None):
     root=root_path()
     try:
@@ -209,7 +272,8 @@ def shell(run, ask=None):
             if cmd in ('/config','/quota'):
                 p,c=config(root); emit(str(p) if cmd=='/config' else ('RESTRICTED' if restricted(c) else 'UNRESTRICTED')); continue
             if cmd=='/models' and not tasks(root): subprocess.run(['opencode','models'],cwd=root); continue
-            if cmd in ('/resume','/recover','/status','/stats','/models','/doctor','/report','/plan','/logs'):
+            if cmd=='/resume': invoke(['resume', *shlex.split(tail)]); continue
+            if cmd in ('/recover','/status','/stats','/models','/doctor','/report','/plan','/logs'):
                 task=choose(root,tail,ask)
                 if task is None: emit('No task selected.'); continue
                 if cmd=='/plan':

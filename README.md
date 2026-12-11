@@ -327,6 +327,8 @@ Keep runtime `.forge/` state, local OpenCode configuration, credentials and logs
 
 Runtime code and defaults are in `src/`, tests in `tests/`, release tooling in `tools/`, and architecture notes in `docs/`. Install from the repository root with `./install.sh`. The installed layout remains unchanged for rollback compatibility. See [architecture](docs/architecture.md). Scan release archives with `python3 tools/release_check.py /path/to/release.zip`.
 
+`forge resume`, `forge --resume` и `/resume` без ID показывают незавершённые задачи текущего проекта. В списке указан текущий или следующий непринятый шаг и время изменения `PROGRESS.md` по местному времени. Задачи без опубликованного плана помечены как планирование. Чтобы продолжить, выберите номер задачи. Enter без номера отменяет выбор. Для прямого запуска используйте `forge resume ID`.
+
 The full test suite exercises interactive menus with `prompt_toolkit`. From the repository root, run it in a virtual environment with that dependency installed.
 
 ```sh

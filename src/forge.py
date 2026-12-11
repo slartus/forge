@@ -251,6 +251,10 @@ def main(argv=None):
         if a.text in ('resume','recover','status','stats','report','models','doctor') and not a.file and not a.task:
             if a.id: task=resolve_task(tasks,a.id)
             elif tasks and getattr(a,'latest',False): task=tasks[0]
+            elif a.text=='resume' and not a.latest:
+                from interactive import choose_unfinished
+                task=choose_unfinished(tasks)
+                if task is None: return 0
             elif len(tasks)==1: task=tasks[0]
             else: raise ValueError('Specify task ID; use forge tasks')
             if task is None: raise ValueError('Task not found')
@@ -332,10 +336,7 @@ def launch(argv=None):
     if opts.latest: rest=['resume','--latest',*rest]
     if opts.resume and '--unattended' in rest: parser.error('Use resume TASK_ID --unattended or --continue --unattended')
     if opts.resume:
-        from interactive import choose
-        task=choose(project_root(),None,input)
-        if task is None: return 0
-        rest=['resume',task.name,*rest]
+        rest=['resume',*rest]
     if not rest and sys.stdin.isatty():
         from interactive import shell
         from project_setup import locked_wizard
