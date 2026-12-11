@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""Sequential OpenCode runner; Python 3.9+, macOS/Linux, no dependencies."""
+import argparse
+import hashlib
+import fcntl
+import json
+import os
+from pathlib import Path
+from terminal_ui import duration, emit as print, Live, enabled, dynamic, wait, busy
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+import time
+import signal
+import selectors
+import random
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from email.utils import parsedate_to_datetime
+
+import quality_gates
+from orchestration import select_agent, activity
+from optimization import role_context, budget, summarize, rule_snapshot, revision_diff
+from accounting import span, timing, task_root, comparison
+from project_rules import DEFAULT_RULES, discover_cached as discover_rules, manifest as rules_manifest, instructions as rules_instructions, acknowledged
+
+DEFAULTS = {'timezone': 'UTC', 'days': [], 'from': '00:00', 'to': '23:59', 'exceptions': {}, 'quotaGroup': 'default', 'rpm': None, 'tpm': None, 'reservePercent': 0, 'quotaPolicy': 'WAIT', 'quotaWaitSeconds': 60, 'maxQuotaWaitSeconds': 86400, 'restricted': {'retries': 12, 'retry_delay': 65, 'min_gap': 20, 'idle_timeout': 1200}, 'unrestricted': {'retries': 8, 'retry_delay': 10, 'min_gap': 0, 'idle_timeout': 600}, 'stepDelaySeconds': 30}
+
+DEFAULTS["projectRules"] = DEFAULT_RULES
+DEFAULTS["qualityGates"] = quality_gates.DEFAULT
+DEFAULTS["notifications"] = {'enabled': True, 'macosNotification': True, 'terminalBell': True, 'bellCount': 3, 'windowTitle': True, 'voice': False, 'onStepAccepted': True, 'onBlocked': True, 'onCompleted': True, 'onQuotaExhausted': True}
+
+DEFAULTS['models'] = {'executor': {'primary': '', 'fallbacks': []}, 'reviewer': {'primary': '', 'fallbacks': []}, 'preferDifferentModels': False, 'reloadBetweenSteps': True, 'quotaGroups': {}, 'fallbackAfterFailures': 2, 'healthTtlSeconds': 1800, 'healthCheckTimeout': 120, 'allowedProviders': []}
+
+DEFAULTS['recovery'] = dict(softContextTokens=80000, hardContextTokens=100000, lengthRetries=1, freshSessions=3, artifactRetries=2)
+
+def artifact_check(verdict, report, role):
+    errors = []
+    v = None
+    try:
+        v = json.loads(verdict.read_text())
+        allowed = {'DONE','BLOCKED'} if role == 'executor' else {'APPROVED','CHANGES_REQUESTED','BLOCKED'}
+        if not isinstance(v, dict) or v.get('status') not in allowed or not isinstance(v.get('summary'), str) or not v['summary'].strip():
+            errors.append('verdict.json: invalid status or summary')
+    except (OSError, ValueError) as e: errors.append('verdict.json: '+(e.strerror or type(e).__name__ if isinstance(e,OSError) else str(e)))
+    try:
+        if not report.read_text().strip(): errors.append('report.md: empty')
+    except (OSError, ValueError) as e: errors.append('report.md: '+(e.strerror or type(e).__name__ if isinstance(e,OSError) else str(e)))
+    return v, errors
+
+def recover_delegation(folder, previous, step, require_ack=False):
+    """Reuse only the exact blocked attempt, never mark it accepted."""
+    reason = previous.get('recoveryReason', previous.get('reason', ''))
+    if previous.get('step') == step and previous.get('status') == 'BLOCKED' and reason == "'task'":
+        matches = []
+        for log in folder.glob('executor-*/output-*.log'):
+            candidate = dict(previous, reason=f'PERMISSION_DENIED: legacy reviewer preflight; Log: runs/{step}/{log.parent.name}/{log.name}')
+            candidate.pop('recoveryReason', None)
+            result = recover_delegation(folder, candidate, step, require_ack)
+            if result is not None: matches.append((result, candidate['reason']))
+        if len(matches) == 1:
+            previous['recoveryReason'] = matches[0][1]
+            return matches[0][0]
+        return None
+    if previous.get('step') != step or previous.get('status') != 'BLOCKED' or not reason.startswith('PERMISSION_DENIED:'):
+        return None
+    match = re.search(r'Log: runs/\d{2}/(executor-[a-f0-9]{12})/(output-\d+\.log)$', reason)
+    if not match or not (folder/'baseline-tree.txt').is_file(): return None
+    attempt = folder/match[1]; log = attempt/match[2]
+    try:
+        metrics = json.loads((attempt/('metrics-'+log.stem.split('-')[-1]+'.json')).read_text())
+        if metrics.get('exitCode') != 0 or metrics.get('artifactErrors') != []: return None
+        if metrics.get('role') != 'executor' or metrics.get('step') != step: return None
+        from context_manifest import permission_denied
+        denied = []
+        for line in log.read_text().splitlines():
+            try: event = json.loads(line)
+            except ValueError: continue
+            if isinstance(event,dict) and permission_denied(event): denied.append(event['part'].get('tool'))
+        if 'task' not in denied or any(t not in ('task','bash','glob','grep','list','read') for t in denied): return None
+        report = attempt/'report.md'
+        v, errors = artifact_check(attempt/'verdict.json', report, 'executor')
+        if errors or v['status'] != 'DONE' or (require_ack and not acknowledged(report)): return None
+        return v, report, metrics.get('requestedModel')
+    except (OSError, ValueError, TypeError, KeyError): return None
+
+
+def has_git(root):
+    return subprocess.run(['git','rev-parse','--show-toplevel'],cwd=root,capture_output=True).returncode == 0 if shutil.which('git') else False
+
+def project_root():
+    if has_git(Path.cwd()):
+        return Path(subprocess.check_output(['git','rev-parse','--show-toplevel'],text=True).strip()).resolve()
+    return Path.cwd().resolve()
+
+def role_labels(planning=False, final=False):
+    if planning: return {'executor': 'PLANNER', 'reviewer': 'PLAN REVIEWER'}
+    if final: return {'executor': 'FINAL EXECUTOR', 'reviewer': 'FINAL REVIEWER'}
+    return {'executor': 'EXECUTOR', 'reviewer': 'REVIEWER'}
+
+def checkpoint(root, folder, runs):
+    # Private temporary Git index: snapshot tracked and nonignored untracked files,
+    # excluding runner history. Never modifies the real index or creates commits.
+    ref = folder / 'baseline-tree.txt'
+    if ref.exists(): return ref.read_text().strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp)/'index'))
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=root, env=env, text=True).strip()
+        # Seed from the actual index, including staged additions and gitlinks.
+        index = Path(subprocess.check_output(['git','rev-parse','--git-path','index'], cwd=root, text=True).strip())
+        if not index.is_absolute(): index = root / index
+        if index.exists(): shutil.copyfile(index, env['GIT_INDEX_FILE'])
+        else: git('read-tree','--empty')
+        excluded = (runs.relative_to(root).as_posix(), 'bootstrap.py', 'bootstrap.config.json', '.opencode.json', '.forge')
+        def is_excluded(p):
+            return any(os.fsdecode(p)==x or os.fsdecode(p).startswith(x+'/') for x in excluded)
+        def paths(*args):
+            return [p for p in subprocess.check_output(['git','ls-files','-z',*args], cwd=root, env=env).split(b'\0') if p]
+        # Update tracked entries without explicitly naming ignored paths.
+        git('add','-u')
+        selected = sorted(set(p for p in paths('--others','--exclude-standard') if not is_excluded(p)))
+        if selected:
+            subprocess.run(['git','--literal-pathspecs','add','--pathspec-from-file=-','--pathspec-file-nul'], cwd=root, env=env, input=b'\0'.join(selected)+b'\0', check=True)
+        # Remove runner paths even if they were previously tracked.
+        removed = sorted(set(p for p in paths('--cached') if is_excluded(p)))
+        if removed:
+            subprocess.run(['git','update-index','--force-remove','-z','--stdin'], cwd=root, env=env, input=b'\0'.join(removed)+b'\0', check=True)
+        tree = git('write-tree')
+    atomic(ref, tree+'\n')
+    return tree
+
+def error_kind(reason):
+    try:
+        data=json.loads(reason).get('error',{}).get('data',{})
+    except (ValueError, AttributeError): data={}
+    code=str(data.get('statusCode',''))
+    if code=='429' or quota_error(reason): return 'quota'
+    if code=='404' and 'model not found' in reason.lower(): return 'model_missing'
+    if 'model not found' in reason.lower(): return 'model_missing'
+    if code=='401': return 'auth'
+    if code=='403': return 'forbidden'
+    if data.get('isRetryable') is False: return 'permanent'
+    return 'transient'
+
+def model_group(c, model):
+    groups = c['models']['quotaGroups']
+    return groups.get(model, groups.get(model.split('/')[0]+'/*', c['quotaGroup']))
+
+def provider_allowed(c, model):
+    allowed = c['models']['allowedProviders']
+    return not allowed or model.split('/')[0] in allowed
+
+def candidates(c, role, override, available, avoid=None):
+    cfg = c['models'][role]
+    models = list(dict.fromkeys([override or cfg['primary']] + cfg['fallbacks']))
+    models = [x for x in models if x in available and provider_allowed(c, x)]
+    if avoid and c['models']['preferDifferentModels']:
+        models.sort(key=lambda x: x == avoid)
+    if not models: raise RuntimeError('No available configured models for '+role+'; run forge setup to select models')
+    return models
+
+def read_metrics(log):
+    totals = dict(input=0, output=0, reasoning=0, cacheRead=0, cacheWrite=0)
+    count = peak = tools = compactions = 0
+    from visibility import ToolOutcomes
+    outcomes = ToolOutcomes()
+    for line in log.read_text(errors='replace').splitlines():
+        try: e = json.loads(line)
+        except ValueError: continue
+        if not isinstance(e, dict): continue
+        if e.get('type')=='tool_use':
+            tools+=1
+            outcomes.feed(e)
+            if (e.get('part') or {}).get('tool')=='compress' and ((e.get('part') or {}).get('state') or {}).get('status')=='completed': compactions+=1
+        if e.get('type') != 'step_finish': continue
+        part = e.get('part') or {}; t = part.get('tokens') or {}
+        if not isinstance(t, dict) or not t: continue
+        cache = t.get('cache') or {}
+        values = dict(input=t.get('input'), output=t.get('output'), reasoning=t.get('reasoning'), cacheRead=cache.get('read'), cacheWrite=cache.get('write'))
+        values = {k:v if isinstance(v,(int,float)) and v>=0 else 0 for k,v in values.items()}
+        for k,v in values.items(): totals[k]+=v
+        peak=max(peak,values['input']+values['cacheRead']+values['cacheWrite'])
+        count+=1
+    return dict(toolEvents=tools,compactions=compactions,**outcomes.summary(),tokens=totals if count else None, measuredSteps=count, peakInputEstimate=peak if count else None)
+
+def notify(c, event, message):
+    n = c['notifications']
+    if not n['enabled'] or not n.get(event): return
+    if sys.stdout.isatty():
+        if n['terminalBell']:
+            print('\a' * max(0, min(10, int(n['bellCount']))), end='', flush=True)
+        if n['windowTitle']:
+            print('\033]0;' + re.sub(r'[\x00-\x1f\x7f]', '', message) + '\007', end='', flush=True)
+    if sys.platform == 'darwin':
+        commands = []
+        if n['macosNotification']:
+            commands.append(['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title "FORGE"', '-e', 'end run', message])
+        if n['voice']: commands.append(['say', message])
+        for cmd in commands:
+            try: subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError: pass
+
+def validate_plan(steps, state, progress_text):
+    ids = {int(x.name[:2]) for x in steps}
+    accepted = state.get('accepted', [])
+    if not isinstance(accepted, list) or any(not isinstance(x,str) or not re.fullmatch(r'\d{2}',x) for x in accepted):
+        raise ValueError('PLAN INTEGRITY ERROR: invalid accepted state')
+    rows = {int(x) for x in re.findall(r'(?m)^\|\s*(\d{2})\s*\|', progress_text)}
+    expected = set(range(1, max(ids | rows | {int(x) for x in accepted} | {0})+1))
+    missing = expected - ids
+    if missing or 0 in ids:
+        raise ValueError('PLAN INTEGRITY ERROR: missing steps: ' + ', '.join(f'{x:02}' for x in sorted(missing)) + ('; invalid step 00' if 0 in ids else ''))
+    if accepted != [f'{x:02}' for x in range(1,len(accepted)+1)]:
+        raise ValueError('PLAN INTEGRITY ERROR: accepted steps are not a contiguous prefix')
+    marked = set(re.findall(r'(?m)^\|\s*(\d{2})\s*\|\s*ACCEPTED\s*\|', progress_text))
+    if marked - set(accepted):
+        raise ValueError('PLAN INTEGRITY ERROR: PROGRESS.md contains ACCEPTED absent from state.json: ' + ', '.join(sorted(marked-set(accepted))))
+
+
+def restricted(c, now=None):
+    now = now or datetime.now(ZoneInfo(c["timezone"]))
+    work = c["exceptions"].get(now.date().isoformat(), now.isoweekday() in c["days"])
+    return work and c["from"] <= now.strftime("%H:%M") < c["to"]
+
+def quota_error(reason):
+    return bool(re.search(r"(?i)\b429\b|rate.?limit|quota.?exceeded|insufficient.quota|resource.exhausted|too many requests", reason))
+
+def retry_after(reason):
+    m = re.search(r"(?i)retry[-_ ]?after[\"\']?\s*[:=]\s*[\"\']?([^\"\'\n,}]+)", reason)
+    if not m: return 0
+    try: return max(0, float(m[1].strip()))
+    except ValueError:
+        try: return max(0, parsedate_to_datetime(m[1].strip()).timestamp()-time.time())
+        except (ValueError, TypeError, OverflowError): return 0
+
+class QuotaPause(Exception): pass
+
+
+
+def atomic(path, content):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        f.write(content)
+        tmp = f.name
+    os.replace(tmp, path)
+
+
+def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, activity_label="OpenCode"):
+    verbose = os.environ.get("FORGE_VERBOSE") == "1"
+    last_heartbeat = time.monotonic()
+    live = Live()
+    from visibility import Metrics
+    live_metrics = Metrics()
+    warned = False
+    calls = 0
+    last_activity = time.monotonic()
+    session = None
+    reason = ''
+    denied = False
+    optional_denied = False
+    with log.open('wb') as out:
+        proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "OPENCODE_DISABLE_CLAUDE_CODE": "true", **(launch_env or {})})
+        start = last = time.monotonic()
+        pending = b''
+        def consume(line):
+            nonlocal session, reason, warned, calls, last_activity, denied, optional_denied
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    live_metrics.feed(event)
+                    last_activity = time.monotonic()
+                    from context_manifest import permission_denied
+                    if permission_denied(event):
+                        if (event.get('part') or {}).get('tool') in ('bash','glob','grep','list','read','task'): optional_denied = True
+                        else: denied = True
+                    if not verbose and os.environ.get('FORGE_QUIET') != '1':
+                        detail = activity(event, root)
+                        if event.get('type') == 'tool_use': calls += 1
+                        if detail:
+                            print('  '+detail, flush=True)
+                        state=(event.get('part') or {}).get('state') or {}
+                        if event.get('type')=='tool_use' and state.get('status')=='error':
+                            print('  Tool error: '+" ".join(str(state.get('error') or state.get('output') or 'see log').split())[:400],flush=True)
+                    sid = event.get('sessionID')
+                    if isinstance(sid, str) and sid: session = sid
+                    if event.get('type') == 'error': reason = json.dumps(event, ensure_ascii=False)
+                    elif event.get('type') == 'step_finish':
+                        part = event.get('part') or {}
+                        if quota_error(reason): reason = ''
+                        if part.get('reason') == 'length' and not reason: reason = 'generation_length'
+                        elif reason == 'generation_length': reason = ''
+                        if context:
+                            t = part.get('tokens') or {}; cache = t.get('cache') or {}
+                            peak = sum(x for x in (t.get('input'),cache.get('read'),cache.get('write')) if isinstance(x,(int,float)))
+                            if peak >= context['softContextTokens'] and (verbose or not warned):
+                                warned = True
+                                live.clear(); print(f'[CONTEXT] estimated input {peak}', flush=True)
+                    elif event.get('type') == 'text' and quota_error(reason): reason = ''
+            except (ValueError, UnicodeError): pass
+            if not line.lstrip().startswith(b'{') and re.search(rb'(?i)HTTP\s*429|rate limit exceeded|too many requests|quota exceeded', line): reason = line.decode(errors='replace')
+            if b'session not found' in line.lower(): reason = 'session not found'
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    now = time.monotonic()
+                    if now-start >= timeout or now-last >= (idle() if callable(idle) else idle):
+                        reason = reason if quota_error(reason) else ('hard timeout' if now-start >= timeout else 'idle timeout')
+                        break
+                    if not verbose and os.environ.get('FORGE_QUIET') != '1' and dynamic():
+                        age=int(now-last_activity)
+                        live.update(activity_label+f" | {'OpenCode running' if age<10 else 'OpenCode running; no recent events'} | {duration(now-start)} | last event {duration(age)} | {calls} tools | {live_metrics.label(context)} | no input required")
+                    if not verbose and os.environ.get('FORGE_QUIET') != '1' and not dynamic() and now-last_heartbeat >= 60:
+                        print(f"  Process running: {duration(now-start)}; last event {duration(now-last_activity)} ago; {calls} tool events; no input required | {live_metrics.label(context)}", flush=True)
+                        last_heartbeat = now
+                    if not sel.select(timeout=0.2 if dynamic() else 1): continue
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk: break
+                    last = time.monotonic(); out.write(chunk); out.flush()
+                    if verbose:
+                        sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()
+                    pending += chunk
+                    while b'\n' in pending:
+                        line, pending = pending.split(b'\n', 1); consume(line)
+                if pending: consume(pending)
+            if proc.poll() is None and not reason:
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired: reason = 'process did not exit'
+        finally:
+            live.clear()
+            if proc.poll() is None:
+                try: os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError: pass
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try: os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    proc.wait()
+            proc.stdout.close()
+    return proc.returncode, session, ('PERMISSION_DENIED: OpenCode rejected a tool call; inspect output log and agent permissions' if denied and not quota_error(reason) else ('OPTIONAL_PERMISSION_DENIED' if optional_denied and not reason else reason))
+
+
+def plan_digest(plan):
+    h = hashlib.sha256()
+    for p in sorted([plan / n for n in ('TASK.md','README.md','ARCHITECTURE.md','PROTOCOL.md','AUDIT.md')] + list((plan/'steps').glob('*.md'))):
+        if p.is_symlink(): raise ValueError('Symlink in plan')
+        h.update(str(p.relative_to(plan)).encode()+b'\0'+p.read_bytes()+b'\0')
+    return h.hexdigest()
+
+def main():
+    executor_approvals=set()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command', choices=['run', 'status', 'resume', 'doctor', 'stats', 'models'])
+    p.add_argument('--approval', action='store_true')
+    p.add_argument('--planning', action='store_true')
+    p.add_argument('--plan', default='docs/ai-workflow')
+    p.add_argument('--model', default=os.getenv('OPENCODE_MODEL'))
+    p.add_argument('--review-model', default=os.getenv('OPENCODE_REVIEW_MODEL'))
+    p.add_argument('--max-reviews', type=int, default=3)
+    p.add_argument('--once', action='store_true')
+    p.add_argument('--timeout', type=int, default=7200)
+    p.add_argument('--retries', type=int, default=None, help='Technical retries per agent')
+    p.add_argument('--idle-timeout', type=int, default=None)
+    p.add_argument('--retry-delay', type=int, default=None)
+    p.add_argument('--min-gap', type=int, default=None)
+    p.add_argument('--config', default='bootstrap.config.json')
+    p.add_argument('--project-config', action='append', default=[])
+    p.add_argument('--quota-policy', choices=['WAIT','PAUSE','ASK_USER'])
+    p.add_argument('--step-delay', type=int, default=None, help='Safe pause in seconds between accepted steps (0 disables)')
+    p.add_argument('--check', action='store_true')
+    p.add_argument('--check-all', action='store_true')
+    a = p.parse_args()
+    config = Path(a.config).resolve()
+    def load_config():
+        c = json.loads(json.dumps(DEFAULTS))
+        def merge(dst, src):
+            for k,v in src.items():
+                if isinstance(v,dict) and isinstance(dst.get(k),dict): merge(dst[k],v)
+                else: dst[k]=v
+        for path in [config, *map(Path,a.project_config)]:
+            if path.exists():
+                from project_setup import read_config
+                merge(c,read_config(path))
+        if a.quota_policy: c['quotaPolicy']=a.quota_policy
+        if c['quotaPolicy'] not in ('WAIT','PAUSE','ASK_USER'): raise ValueError('Unsupported quota policy')
+        if type(c['stepDelaySeconds']) is not int or c['stepDelaySeconds']<0: raise ValueError('Invalid step delay')
+        for role in ('executor','reviewer'):
+            cfg=c['models'][role]
+            if not isinstance(cfg['primary'],str) or not isinstance(cfg['fallbacks'],list) or not all(isinstance(x,str) for x in cfg['fallbacks']): raise ValueError('Invalid model configuration')
+        if type(c['models']['fallbackAfterFailures']) is not int or c['models']['fallbackAfterFailures']<1: raise ValueError('Invalid fallback threshold')
+        for k,v in c['recovery'].items():
+            if type(v) is not int or v < 1: raise ValueError('Invalid recovery setting: '+k)
+        if c['recovery']['softContextTokens'] > c['recovery']['hardContextTokens']: raise ValueError('Invalid context thresholds')
+        quality_gates.validate(c["qualityGates"])
+        return c
+    try: c = load_config()
+    except (ValueError, TypeError, KeyError, OSError) as exc: p.error(f"[CONFIG ERROR] {exc}; layers: {config}, {a.project_config}")
+    step_delay = a.step_delay if a.step_delay is not None else c['stepDelaySeconds']
+    if step_delay < 0: p.error('Invalid step delay')
+    last_mode = restricted(c)
+    def setting(k):
+        nonlocal last_mode
+        mode = restricted(c)
+        if mode != last_mode:
+            print('[QUOTA] ' + ('RESTRICTED' if last_mode else 'UNRESTRICTED') + ' -> ' + ('RESTRICTED' if mode else 'UNRESTRICTED'), flush=True)
+            last_mode = mode
+        override = getattr(a,k)
+        return override if override is not None else c['restricted' if restricted(c) else 'unrestricted'][k]
+    for mode in ('restricted','unrestricted'):
+        for k in ('idle_timeout','retry_delay','retries','min_gap'):
+            v = getattr(a,k) if getattr(a,k) is not None else c[mode][k]
+            if not isinstance(v,int) or v < (1 if k in ('idle_timeout','retry_delay') else 0): p.error('Invalid retry settings')
+    if c['quotaWaitSeconds'] <= 0 or c['maxQuotaWaitSeconds'] <= 0: p.error('Invalid quota wait settings')
+    print('Quota mode: ' + ('RESTRICTED' if restricted(c) else 'UNRESTRICTED'), flush=True)
+    if a.max_reviews < 1 or a.timeout < 1:
+        p.error('Limits must be positive')
+    with busy("Resolving project workspace"):
+        root = project_root()
+        plan = (root / a.plan).resolve()
+    def discover_steps():
+        return sorted((plan / 'steps').glob('[0-9][0-9]-step.md'))
+    os.environ["FORGE_TIMING_FILE"]=str(task_root(plan)/"timing.jsonl")
+    steps = discover_steps()
+    if not steps or not (plan / 'PROGRESS.md').is_file():
+        p.error(f'Plan not found: {plan}')
+    if a.command == 'doctor':
+        if not shutil.which('opencode'): p.error('opencode not found')
+        subprocess.run(['opencode','--version'], check=True)
+        subprocess.run(['opencode','run','--help'], check=True)
+        print(f'Plan: {plan}; steps: {len(steps)}')
+        return
+    runs = plan / 'runs'
+    runs.mkdir(exist_ok=True)
+    if a.command == 'stats':
+        rows=[]
+        for f in sorted(runs.glob('*/**/metrics-*.json')):
+            try:
+                row=json.loads(f.read_text()); row['scope']=str(f.relative_to(plan).parts[1]) if f.relative_to(plan).parts[0]=='planning' else 'execution'; rows.append(row)
+            except (OSError,ValueError): continue
+        for f in sorted(plan.glob('planning/*/runs/*/**/metrics-*.json')):
+            try:
+                row=json.loads(f.read_text()); row['scope']=str(f.relative_to(plan).parts[1]) if f.relative_to(plan).parts[0]=='planning' else 'execution'; rows.append(row)
+            except (OSError,ValueError): continue
+        print(json.dumps({'attempts':rows,'count':len(rows),'agentSeconds':sum(r.get('durationSeconds',0) for r in rows),'summary':summarize(rows),'timing':timing(task_root(plan)),'comparison':comparison(rows),'elapsedSinceTaskFileSeconds':max(0,time.time()-(plan/'TASK.md').stat().st_mtime) if (plan/'TASK.md').exists() else None},ensure_ascii=False,indent=2)); return 0
+    healthfile = runs / 'model-health.json'
+    def load_health():
+        try: return json.loads(healthfile.read_text())
+        except (OSError, ValueError): return {}
+    health = load_health()
+    def mark(model, status):
+        health[model] = {'status':status,'checkedAt':time.time()}
+        atomic(healthfile,json.dumps(health,indent=2)+'\n')
+    def healthy(model):
+        row=health.get(model,{})
+        return row.get('status') not in ('model_missing','forbidden','permanent') or time.time()-row.get('checkedAt',0)>=c['models']['healthTtlSeconds']
+    def catalog():
+        with busy('Discovering available OpenCode models'):
+            listing=subprocess.run(['opencode','models'],cwd=root,text=True,capture_output=True,timeout=60)
+        if listing.returncode: raise RuntimeError('opencode models failed')
+        return {x.strip() for x in listing.stdout.splitlines() if re.fullmatch(r'[^\s/]+/[^\s]+',x.strip())}
+    statefile = runs / 'state.json'  
+    with (runs / 'runner.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if a.command == 'models':
+            available=catalog()
+            configured=set(sum(([c['models'][r]['primary']]+c['models'][r]['fallbacks'] for r in ('executor','reviewer')),[]))
+            for model in sorted((available | configured) - {''}):
+                allowed=provider_allowed(c, model)
+                if (a.check_all or (a.check and model in configured)) and allowed and model in available:
+                    try:
+                        result=subprocess.run(['opencode','run','--dir',str(root.resolve()),'--format','json','--model',model,'Reply only OK. Do not use tools or read files.'],cwd=root,text=True,capture_output=True,timeout=c['models']['healthCheckTimeout'])
+                        events=[]
+                        for line in result.stdout.splitlines():
+                            try: events.append(json.loads(line))
+                            except ValueError: pass
+                        errors=[e for e in events if isinstance(e,dict) and e.get('type')=='error']
+                        status=error_kind(json.dumps(errors[-1])) if errors else ('ok' if result.returncode==0 and any(isinstance(e,dict) and e.get('type')=='text' for e in events) else 'unknown')
+                    except subprocess.TimeoutExpired: status='timeout'
+                    mark(model,status)
+                    print(model, status,flush=True)
+                    if status in ('quota','auth'): break
+                    wait(setting('min_gap'), 'Rate limit spacing')
+                else: print(model, 'not allowed' if not allowed else ('not listed' if model not in available else health.get(model,{}).get('status','unchecked')),flush=True)
+            return 0
+        state = json.loads(statefile.read_text()) if statefile.exists() else {'accepted': [], 'current': None}
+        def save(): atomic(statefile, json.dumps(state, ensure_ascii=False, indent=2)+'\n')
+        def progress():
+            path = plan / 'PROGRESS.md'
+            s = path.read_text()
+            for step in steps:
+                n = step.name[:2]
+                if n in state['accepted']:
+                    s = re.sub(rf'(?m)^\| {n} \| [^|]+\|', f'| {n} | ACCEPTED |', s)
+            missing = [f'| {x.name[:2]} | TODO | — | — | — |' for x in steps if not re.search(rf'(?m)^\|\s*{x.name[:2]}\s*\|', s)]
+            if missing:
+                rows = list(re.finditer(r'(?m)^\|\s*\d{2}\s*\|.*$', s))
+                if not rows: raise RuntimeError('Progress table not found')
+                pos = rows[-1].end()
+                s = s[:pos] + '\n' + '\n'.join(missing) + s[pos:]
+            pending = next((x.name[:2] for x in steps if x.name[:2] not in state['accepted']), None)
+            s = re.sub(r'(?m)^Текущий шаг:.*$', f'Текущий шаг: {pending or "—"}. Статус: {"IN_PROGRESS" if pending else "COMPLETED"}.', s)
+            atomic(path, s)
+        validate_plan(steps, state, (plan / 'PROGRESS.md').read_text())
+        if a.command == 'status':
+            print(json.dumps(state, ensure_ascii=False, indent=2)); print(f'{len(state["accepted"])}/{len(steps)} accepted'); return
+        if not shutil.which('opencode'): p.error('opencode not found')
+        while True:
+            if a.approval and json.loads((plan/'APPROVAL.json').read_text())['sha256'] != plan_digest(plan):
+                raise ValueError('Plan changed; approval required')
+            if c['models']['reloadBetweenSteps']:
+                updated = load_config()
+                if updated != c:
+                    print('[CONFIG] Configuration changed, reloaded successfully.',flush=True)
+                    for role in ('executor','reviewer'):
+                        old,new=c['models'][role]['primary'],updated['models'][role]['primary']
+                        if old!=new: print(f'[MODEL] {role}: {old} -> {new}',flush=True)
+                c = updated
+                step_delay = a.step_delay if a.step_delay is not None else c['stepDelaySeconds']
+            refreshed = discover_steps()
+            added = sorted(set(refreshed) - set(steps))
+            if added:
+                print('New steps discovered: ' + ', '.join(x.name[:2] for x in added), flush=True)
+            steps = refreshed
+            if not steps: raise RuntimeError('No steps found; plan directory disappeared')
+            validate_plan(steps, state, (plan / 'PROGRESS.md').read_text())
+            progress()
+            step = next((x for x in steps if x.name[:2] not in state['accepted']), None)
+            if step is None: break
+            n = step.name[:2]
+            available = {m for m in catalog() if healthy(m)}
+            executor_models = candidates(c,'executor',a.model,available)
+            reviewer_models = candidates(c,'reviewer',a.review_model,available,executor_models[0])
+            final_step = step.read_text().startswith('# Final integration verification')
+            labels = role_labels(a.planning, final_step)
+            if a.planning and (plan/'REVISION.json').exists(): labels={'executor':'PLAN REVISION','reviewer':'REVISION REVIEWER'}
+            prefix = '[PLAN]' if a.planning else f'[{n}/{len(steps):02}]'
+            print(f'{prefix} {labels["executor"]}: {executor_models[0]}; {labels["reviewer"]}: {reviewer_models[0]}',flush=True)
+            folder = runs / n; folder.mkdir(exist_ok=True)
+            # Keep each attempt distinct; resume never trusts stale verdicts.
+            previous = state.get('current') or {}
+            feedback = previous.get('feedback', '') if previous.get('step') == n else ''
+            state['current'] = {'step': n, 'status': 'RUNNING', 'feedback': feedback}; save()
+            rules_cfg = c["projectRules"]
+            def agent(role, models, prompt):
+                models = [m for m in models if healthy(m)]
+                if not models: raise RuntimeError('All configured models unavailable; update config or wait for health TTL')
+                model_index = 0
+                model = models[0]
+                failures = 0
+                attempt = folder / (role + '-' + uuid.uuid4().hex[:12]); attempt.mkdir()
+                verdict = attempt / 'verdict.json'
+                report = attempt / 'report.md'
+                if a.planning and (plan/'DRAFT.json').exists():
+                    from context_manifest import instructions
+                    prompt += instructions(plan,role)
+                    if role=='reviewer' and (plan/'REVISION.json').exists():
+                        target=Path(json.loads((plan/'DRAFT.json').read_text())['path'])
+                        diff=attempt/'revision.diff'; atomic(diff,revision_diff(plan/'previous',target))
+                        prompt += f'\nRead deterministic revision diff {diff}. Independently verify changed claims and full coverage; do not repeat unchanged audit unless evidence requires it.'
+                prompt += quality_gates.instructions(c["qualityGates"], a.planning, final_step)
+                manifest_data=role_context(plan,step,role,a.planning,final_step,baseline)
+                atomic(attempt/'context.json',json.dumps(manifest_data,ensure_ascii=False,indent=2))
+                prompt += '\nExact input documents: '+json.dumps(manifest_data['documents'],ensure_ascii=False)+'\nDo not search runner history; read additional source only when required.'
+                prompt += rules_instructions(rules_path, rules_cfg)
+                prompt += f'\nРабочая директория уже является корнем проекта. Используй git status, git diff, git log, git rev-parse HEAD, git ls-files --others --exclude-standard без -C, без конвейеров и перенаправлений. При отказе необязательной команды используй read/glob/grep; при отказе обязательной операции верни BLOCKED. Не изучай внутренности FORGE, конфиги engine или старые логи. Комментарии пользователю на русском.\nЗапиши подробный отчёт в {report}. Последним действием запиши JSON в {verdict} с полями status и summary (оба строки, summary непустая). Затем заверши работу. Не изменяй другие файлы runs и state.json.\n'
+                (attempt / 'prompt.md').write_text(prompt)
+                session = None
+                retry = 0
+                launch = 0
+                quota_started = None
+                quota_deadline = 0
+                immediate = False
+                fresh = lengths = repairs = 0
+                recovery = ''
+                limits = budget(c,model)
+                while quota_deadline or retry <= setting("retries"):
+                    launch += 1
+                    limits=budget(c,model)
+                    wait_started=time.monotonic()
+                    if quota_deadline:
+                        wait(max(0, quota_deadline-time.time()), "Quota wait")
+                        quota_deadline = 0
+                    elif immediate:
+                        immediate = False
+                    elif retry:
+                        delay = min(900, setting("retry_delay") * 2 ** min(retry-1, 4)) + random.uniform(0, 5)
+                        print(f'[{n}] Retry {retry}/{setting("retries")} in {duration(delay)}', flush=True)
+                        wait(delay, "Retry backoff")
+                    elif setting("min_gap"):
+                        wait(setting("min_gap"), "Rate limit spacing")
+                    wait_seconds=time.monotonic()-wait_started
+                    message = prompt if not session else f'Продолжи исходное задание без повторного аудита. Отчёт: {report}; вердикт: {verdict}.'
+                    if recovery: message = recovery + '\n' + (prompt if not session else f'Артефакты: {report}, {verdict}. Допустимые статусы указаны в исходном задании. Не повторяй аудит.')
+                    if role == 'executor' and not a.planning:
+                        from agent_policy import ORCHESTRATION_NOTICE
+                        message = ORCHESTRATION_NOTICE + '\n\n' + message
+                        message += '\nНе используй rm -rf, sudo, git reset --hard, git clean -fd или force push. Для временных файлов используй новую директорию mktemp -d, если разрешено. Для ZIP предпочитай unzip -l или unzip -t. Не обходи запреты через другие инструменты. Запиши обязательные артефакты до итогового сообщения.\n'
+                    message += '\nЕсли используешь compress, обязательно передай topic — непустую содержательную строку о текущем этапе и сохраняемом контексте. Не вызывай compress без topic. При ошибке аргументов исправь их; не подменяй этим обязательные проверки.\n'
+                    message += '\nПри ошибке edit (oldString not found) перечитай актуальный файл, найди точный фрагмент с пробелами и переносами, повтори edit и проверь результат чтением. Успешная запись другого файла не исправляет исходную ошибку. Не заявляй об исправлении без проверки. Не обходи отказы разрешений.\n'
+                    if a.planning or role == 'reviewer':
+                        from agent_policy import DIAGNOSTIC_NOTICE, tool_inventory
+                        message += '\n'+DIAGNOSTIC_NOTICE+'\nPATH inventory (availability only): '+json.dumps(tool_inventory())+'\n'
+                    from orchestration import verify_workspace, agent_mode
+                    verify_workspace(root, plan)
+                    from agent_policy import scoped_agent, executor_launch
+                    launch_env = None
+                    if a.planning or role == 'reviewer':
+                        selected, launch_env = scoped_agent(root, plan, attempt, role, a.planning, final_step, c.get('projectOrchestration',{}))
+                    else:
+                        selected = select_agent(root, 'executor', c.get('projectOrchestration',{}))
+                        selected, launch_env = executor_prepared
+                    if role == 'executor' and not a.planning:
+                        policy=json.loads(launch_env.get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{}).get('permission',{})
+                        denies={k:([p for p,v in val.items() if v=='deny'] if isinstance(val,dict) else ['*'] if val=='deny' else []) for k,val in policy.items()}
+                        message += '\nEffective explicit denials (not exhaustive): '+json.dumps({k:v for k,v in denies.items() if v},ensure_ascii=False)+'\n'
+                    (attempt / f'launch-{launch}-prompt.md').write_text(message)
+                    from agent_policy import check_artifact_permissions
+                    check_artifact_permissions(root,launch_env,selected,[report,verdict])
+                    print(f'[AGENT] requested primary: {selected}', flush=True)
+                    if launch_env and launch == 1:
+                        from agent_policy import probe, executor_probe
+                        with span('permissionProbe'), busy('Checking actual OpenCode write permissions'):
+                            (probe if a.planning or role == "reviewer" else executor_probe)(root, selected, launch_env, model, attempt)
+                        if setting('min_gap'): wait(setting('min_gap'), 'Rate limit spacing after probe')
+                    cmd = ['opencode','run','--dir',str(root.resolve()),'--format','json'] + (['--agent',selected] if selected else []) + (['--model',model] if model else []) + (['--session',session] if session else []) + [message]
+                    # Remove stale verdict before retry, retain reports for diagnosis.
+                    if verdict.exists(): verdict.rename(attempt / f'verdict-before-{launch}.json')
+                    if report.exists(): report.rename(attempt / f'report-before-{launch}.md')
+                    print(f'{prefix} {labels[role]} — attempt {launch} ({model})', flush=True)
+                    log = attempt / f'output-{launch}.log'
+                    state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion='1.12.2', agentStartedAt=time.time())
+                    save()
+                    started = time.monotonic()
+                    with span("agent"):
+                        rc, found, reason = run_process(cmd, root, log, a.timeout, lambda: setting("idle_timeout"), limits, launch_env, activity_label=f"{prefix} {labels[role]}")
+                    metrics = read_metrics(log)
+                    print(f"[METRICS] {labels[role]} | {duration(time.monotonic()-started)} | peak: {metrics.get('peakInputEstimate')} | tokens: {metrics.get('tokens')} | compactions: {metrics.get('compactions')} | tool errors: {metrics.get('toolErrors')} (recovered: {metrics.get('recoveredToolErrors')}, unresolved/other: {metrics.get('otherToolErrors')})", flush=True)
+                    if metrics.get('tokens'):
+                        t=metrics['tokens']; denominator=t['input']+t['cacheRead']+t['cacheWrite']
+                        metrics['cacheReadShareEstimate']=t['cacheRead']/denominator if denominator else None
+                    metrics.update(forgeVersion="1.12.2",step=n,role=role,roleLabel=labels[role],waitSeconds=round(wait_seconds,2),promptBytes=len(message.encode()),requestedModel=model,quotaGroup=model_group(c,model),durationSeconds=round(time.monotonic()-started,2),exitCode=rc,quotaError=quota_error(reason),attempt=attempt.name,launch=launch)
+                    atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
+                    session = found or session
+                    if session: atomic(attempt / 'session.txt', session+'\n')
+                    v, errors = artifact_check(verdict, report, role)
+                    if not errors and rules_cfg["enabled"] and rules_cfg["requireAcknowledgement"] and v["status"] != "BLOCKED" and not acknowledged(report): errors.append("Missing PROJECT_RULES acknowledgement in report")
+                    metrics.update(artifactErrors=errors, finishReason=reason, recoverySessions=fresh, artifactRecoveries=repairs)
+                    atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
+                    if reason=='OPTIONAL_PERMISSION_DENIED' and not errors:
+                        print('[DIAGNOSTICS] Optional tool denied; required artifacts validated. See '+str(log), flush=True)
+                        reason=''
+                    if not errors and not quota_error(reason) and (v['status']=='BLOCKED' or (rc==0 and reason in ('','generation_length'))):
+                        if rules_cfg['enabled'] and v['status'] != 'BLOCKED':
+                            if rules_cfg['requireAcknowledgement']:
+                                print(f'[RULES] {labels[role]}: acknowledgement present (agent report)', flush=True)
+                            if role == 'reviewer' and rules_cfg['reviewCompliance']:
+                                print(f'[RULES] {labels[role]} verdict: {v["status"]} (see report)', flush=True)
+                        mark(model,'ok'); return v, report, model
+                    if reason=='OPTIONAL_PERMISSION_DENIED' and rc==0 and errors:
+                        print('[RECOVERY] Optional tool denied; recovering missing artifacts without expanding permissions.', flush=True)
+                        reason='optional_artifact_recovery'
+                    elif reason=='OPTIONAL_PERMISSION_DENIED':
+                        raise RuntimeError('Tool permission denied; inspect '+str(log.relative_to(plan)))
+                    if reason.startswith('PERMISSION_DENIED:'):
+                        raise RuntimeError(reason+'; no automatic retry. Log: '+str(log.relative_to(plan)))
+                    print(f'[{n}] Failure: exit={rc}; {reason}; '+ '; '.join(errors), flush=True)
+                    if reason == 'generation_length' or (rc == 0 and reason in ('','optional_artifact_recovery') and errors):
+                        peak = metrics.get('peakInputEstimate') or 0
+                        if reason == 'generation_length':
+                            lengths += 1
+                            new = lengths > limits['lengthRetries'] or peak >= limits['softContextTokens'] or not session
+                            recovery = 'Лимит генерации исчерпан. Продолжи с существующих изменений, выполни только оставшиеся критерии и тесты. Не исследуй весь проект заново.'
+                        else:
+                            repairs += 1
+                            if repairs > limits['artifactRetries']: raise RuntimeError('Artifact recovery limit: '+ '; '.join(errors))
+                            new = reason == 'optional_artifact_recovery' or peak >= limits['hardContextTokens'] or not session
+                            recovery = 'Не повторяй запрещённые команды и не обходи ограничения. Используй безопасные разрешённые альтернативы; если обязательная проверка недоступна, сообщи BLOCKED. Восстановление артефактов: '+ '; '.join(errors)+'. Проверь фактическую готовность задачи, не заявляй DONE/APPROVED без доказательств. Создай корректные отчёт и verdict.'
+                        if new:
+                            fresh += 1
+                            if fresh > limits['freshSessions']: raise RuntimeError('Fresh session recovery limit reached')
+                            session = None
+                        print(f'[{n}] RECOVERY: {"fresh session" if new else "continue session"}; {recovery}',flush=True)
+                        immediate = True
+                        wait(setting('min_gap'), 'Rate limit spacing')
+                        continue
+                    recovery = ''
+                    kind = error_kind(reason)
+                    if kind in ('model_missing','forbidden','permanent','auth'):
+                        if kind == 'auth': raise RuntimeError('Provider authentication failed; check credentials')
+                        mark(model,kind)
+                        available.discard(model)
+                        model_index += 1
+                        while model_index < len(models) and not healthy(models[model_index]): model_index += 1
+                        if model_index >= len(models): raise RuntimeError('No healthy fallback models; update config or wait for health TTL')
+                        model=models[model_index]; session=None; failures=0; immediate=True
+                        print(f'[{n}] Immediate fallback ({kind}): {model}',flush=True)
+                        continue
+                    if quota_error(reason):
+                        if quota_started is None: notify(c, 'onQuotaExhausted', f'Step {n}: shared quota exhausted')
+                        quota_started = quota_started or time.time()
+                        policy = 'WAIT' if os.environ.get('FORGE_UNATTENDED')=='1' else c['quotaPolicy']
+                        if policy == 'ASK_USER':
+                            if not sys.stdin.isatty(): policy = 'PAUSE'
+                            else:
+                                from interactive import menu
+                                with span('userInput'):
+                                    policy = 'WAIT' if menu('Quota exhausted', [('n','Pause'),('y','Wait')]) == 'y' else 'PAUSE'
+                        delay = max(c['quotaWaitSeconds'], retry_after(reason))
+                        if policy == 'PAUSE' or time.time()+delay-quota_started > c['maxQuotaWaitSeconds']:
+                            raise QuotaPause('Quota exhausted; resume after reset')
+                        quota_deadline = time.time()+delay
+                        print(f'[{n}] Shared quota exhausted; waiting {duration(delay)}', flush=True)
+                        continue
+                    quota_started = None
+                    retry += 1
+                    failures += 1
+                    if failures >= c['models']['fallbackAfterFailures'] and model_index+1 < len(models) and retry <= setting('retries'):
+                        model_index += 1; model = models[model_index]; session = None; failures = 0
+                        print(f'[{n}] {role} fallback: {model}',flush=True)
+                    if reason == 'session not found': session = None
+                raise RuntimeError(f'Technical retry limit reached: {attempt}')
+            common = f'''Репозиторий: {root}. План: {plan}. Текущий этап: {step}.
+Прочитай текущий этап и исходники в его области. Остальные документы плана открывай только для уточнения требований, архитектуры и критериев; не перечитывай уже известные документы. Учитывай незавершённые изменения предыдущих попыток; не откатывай их. Не переходи к другим этапам. Не делай commit, push, reset или очистку чужих изменений. Не выставляй ACCEPTED: это делает runner. При необходимости ответа пользователя верни BLOCKED с конкретным вопросом. Не меняй файлы плана, кроме требуемых отчётов и записей PROGRESS.md; не меняй bootstrap.py.'''
+            if a.planning:
+                if (plan/'REVISION.json').exists():
+                    labels={'executor':'PLAN REVISION','reviewer':'REVISION REVIEWER'}
+                common = f'Рабочий каталог: {root}. Прочитай только {step} и указанные там документы. Не изучай служебные файлы FORGE. Не меняй исходники. Используй абсолютные пути. Сохраняй готовые части черновика.'
+            try:
+                rules_path = plan / 'PROJECT_RULES.md'
+                if rules_cfg['enabled']:
+                    if rules_cfg['reloadBetweenSteps'] or not rules_path.exists():
+                        print("[RULES] Discovering project instructions…", flush=True)
+                        with busy("Discovering project instructions"):
+                            entries = discover_rules(root, rules_cfg, task_root(plan)/"rules-cache.json")
+                            rule_snapshot(rules_path, entries, rules_manifest)
+                        print(f'[RULES] {len(entries)} instruction files discovered', flush=True)
+                        for entry in entries if os.environ.get("FORGE_VERBOSE") == "1" else [e for e in entries if not e["scope"].startswith("conditional")]:
+                            path = Path(entry['path'])
+                            try: display = str(path.relative_to(root))
+                            except ValueError: display = str(path)
+                            print(f'  {display} ({entry["scope"]})', flush=True)
+                        print(f"[RULES] Conditional catalog: {sum(e['scope'].startswith('conditional') for e in entries)}; /rules for details", flush=True)
+                executor_prepared=None
+                if not a.planning:
+                    from agent_policy import executor_launch
+                    from orchestration import verify_workspace
+                    verify_workspace(root, plan)
+                    selected_executor = select_agent(root, 'executor', c.get('projectOrchestration',{}))
+                    executor_prepared=executor_launch(root, selected_executor, c.get('projectOrchestration',{}), executor_approvals)
+                if has_git(root): print("[GIT] Preparing checkpoint… (no input required)", flush=True)
+                with busy("Preparing Git checkpoint"):
+                    baseline = checkpoint(root, folder, runs) if has_git(root) else None
+                if os.environ.get('FORGE_VERBOSE') == '1': print(f'[{n}] Git baseline: {baseline}', flush=True)
+                if baseline and not a.planning: common += f'\nСнимок начала этапа: {baseline}. Для изменений этапа используй git diff {baseline} и git ls-files --others --exclude-standard; учитывай новые файлы, не анализируй весь накопленный diff без необходимости. Не меняй Git index.'
+                elif not a.planning: common += '\nGit недоступен: проверяй фактические файлы и тесты без Git diff; не инициализируй Git без запроса.'
+                recovered = recover_delegation(folder, previous, n, rules_cfg['enabled'] and rules_cfg['requireAcknowledgement']) if not a.planning else None
+                for i in range(1, a.max_reviews+1):
+                    if recovered is not None:
+                        v, report, used_model = recovered
+                        used_model = used_model or executor_models[0]
+                        state['current']['recoveryReason'] = previous.get('recoveryReason', previous.get('reason', '')); save()
+                        recovered = None
+                        print(f'{prefix} RECOVERED executor artifacts; independent review required', flush=True)
+                    else:
+                        v, report, used_model = agent('executor', executor_models, common + f'\nВыполни только этап {n}, проверь критерии, запусти тесты, обнови PROGRESS.md без ACCEPTED. Предыдущие замечания: {feedback or "нет"}. Допустимые status: DONE, BLOCKED.')
+                    if v['status'] != 'DONE': raise RuntimeError(v['summary'])
+                    if a.planning and (plan/'DRAFT.json').exists():
+                        from forge import draft_files
+                        draft_files(Path(json.loads((plan/'DRAFT.json').read_text())['path']))
+                    if a.planning and (plan/'DRAFT.json').exists():
+                        from context_manifest import digest as draft_digest
+                        reviewed_target=Path(json.loads((plan/'DRAFT.json').read_text())['path'])
+                        reviewed_digest=draft_digest(reviewed_target)
+                    else: reviewed_target=None
+                    validation_prompt = ''
+                    if reviewed_target is not None:
+                        from validation import validate_revision
+                        with tempfile.TemporaryDirectory() as tmp:
+                            evidence = validate_revision(root,plan,reviewed_target,baseline,lambda: checkpoint(root,Path(tmp),runs))
+                        atomic(plan/'VALIDATION.json',json.dumps(evidence,ensure_ascii=True,indent=2))
+                        if evidence['sourceChanges']:
+                            raise RuntimeError('Planning modified project files; see VALIDATION.json')
+                        if not evidence['progressValid']:
+                            raise RuntimeError('Planning progress invalid; see VALIDATION.json')
+                        validation_prompt = '\nMechanical checks already performed by FORGE: '+json.dumps(evidence,ensure_ascii=True)+'\nDo not repeat file discovery, numbering, audit byte comparison, progress or Git status checks. Null means unavailable, not passed. Independently review semantic coverage, architecture, acceptance criteria and changed factual claims.'
+                    gate_failures = []
+                    if not a.planning and c['qualityGates']['mode'] == 'auto' and (c['qualityGates']['checks'] or c['qualityGates'].get('gradleDiscovery')):
+                        gate_cfg=c['qualityGates']
+                        if gate_cfg.get('gradleDiscovery'):
+                            from quality_discovery import effective, changed
+                            gate_cfg,gaps=effective(gate_cfg,root,changed(root, 'HEAD' if final_step else baseline or 'HEAD'),final_step)
+                            validation_prompt += '\nUncovered automatic Gradle checks (review applicability; not passed): '+json.dumps(gaps,ensure_ascii=False)
+                        evidence_path, gate_rows = quality_gates.run(gate_cfg, root, folder / ('quality-' + uuid.uuid4().hex[:12]), n, final_step)
+                        gate_failures = quality_gates.failures(gate_rows)
+                        validation_prompt += '\nFORGE quality evidence: '+str(evidence_path)+' '+json.dumps(gate_rows,ensure_ascii=False)
+                        print('[QUALITY] '+', '.join(r['id']+': '+r['status'] for r in gate_rows),flush=True)
+                        if any(r['status'] in ('BLOCKED','MANUAL_REQUIRED') for r in gate_failures):
+                            raise RuntimeError('Required quality gate unavailable; see '+str(evidence_path))
+                        if gate_failures:
+                            feedback = 'Required quality gates failed: '+str(evidence_path)+' '+json.dumps(gate_failures,ensure_ascii=False)
+                            state['current']['feedback']=feedback; save()
+                            continue
+                    v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты; для реализации проверь код и git diff, включая новые файлы. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.')
+                    if v['status'] == 'APPROVED':
+                        if reviewed_target is not None:
+                            if draft_digest(reviewed_target)!=reviewed_digest: raise RuntimeError('Draft changed during review')
+                            atomic(plan/'REVIEW_DIGEST.json',json.dumps({'sha256':reviewed_digest}))
+                        state['accepted'].append(n); state['current'] = None; save(); progress()
+                        print(f'{prefix} ACCEPTED', flush=True); break
+                    if v['status'] != 'CHANGES_REQUESTED': raise RuntimeError(v['summary'])
+                    print(f'[{n}] CHANGES REQUESTED: {v["summary"][:240]}', flush=True)
+                    state['current'].pop('recoveryReason', None)
+                    feedback = f'{v["summary"]}\nПодробности: {review}'
+                    state['current']['feedback'] = feedback; save()
+                else: raise RuntimeError('Review iteration limit reached')
+            except (Exception, KeyboardInterrupt) as e:
+                if state['current'] is None: raise
+                state['current']['status'] = 'PAUSED' if isinstance(e, QuotaPause) else 'BLOCKED'; state['current']['reason'] = str(e) or 'Interrupted'; save()
+                print(f'[{n}] {state["current"]["status"]}: {state["current"]["reason"]}', file=sys.stderr)
+                notify(c, 'onBlocked', f'Step {n}: {state["current"]["status"]}')
+                return 1
+            notify(c, 'onStepAccepted', f'Step {n} ACCEPTED' + (f' — next step in {step_delay}s; Ctrl+C to stop' if not a.once and step_delay and any(x.name[:2] not in state['accepted'] for x in discover_steps()) else ''))
+            if a.once: return 0
+            if step_delay and any(x.name[:2] not in state['accepted'] for x in discover_steps()):
+                print(f'[{n}] Safe pause: {step_delay}s before next step. Ctrl+C to stop safely.', flush=True)
+                deadline = time.monotonic() + step_delay
+                try:
+                    wait(max(0, deadline-time.monotonic()), "Safe pause before next step")
+                    print(flush=True)
+                except KeyboardInterrupt:
+                    print('\nStopped safely between steps. Run bootstrap.py resume to continue.', flush=True)
+                    return 130
+        print('All steps accepted.')
+        notify(c, 'onCompleted', 'All steps accepted')
+    return 0
+
+if __name__ == '__main__':
+    try: sys.exit(main())
+    except BlockingIOError: sys.exit('Another runner is active')
+    except ValueError as e: sys.exit(str(e))

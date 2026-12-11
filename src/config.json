@@ -1,0 +1,77 @@
+{
+  "timezone": "UTC",
+  "days": [],
+  "from": "00:00",
+  "to": "23:59",
+  "exceptions": {},
+  "quotaGroup": "default",
+  "rpm": null,
+  "tpm": null,
+  "reservePercent": 0,
+  "quotaPolicy": "WAIT",
+  "quotaWaitSeconds": 60,
+  "maxQuotaWaitSeconds": 86400,
+  "restricted": {
+    "retries": 12,
+    "retry_delay": 65,
+    "min_gap": 20,
+    "idle_timeout": 1200
+  },
+  "unrestricted": {
+    "retries": 8,
+    "retry_delay": 10,
+    "min_gap": 0,
+    "idle_timeout": 600
+  },
+  "stepDelaySeconds": 30,
+  "notifications": {
+    "enabled": true,
+    "macosNotification": true,
+    "terminalBell": true,
+    "bellCount": 3,
+    "windowTitle": true,
+    "voice": false,
+    "onStepAccepted": true,
+    "onBlocked": true,
+    "onCompleted": true,
+    "onQuotaExhausted": true
+  },
+  "models": {
+    "executor": {
+      "primary": "",
+      "fallbacks": []
+    },
+    "reviewer": {
+      "primary": "",
+      "fallbacks": []
+    },
+    "preferDifferentModels": false,
+    "reloadBetweenSteps": true,
+    "quotaGroups": {},
+    "fallbackAfterFailures": 2,
+    "healthTtlSeconds": 1800,
+    "healthCheckTimeout": 120,
+    "allowedProviders": []
+  },
+  "recovery": {
+    "softContextTokens": 80000,
+    "hardContextTokens": 100000,
+    "lengthRetries": 1,
+    "freshSessions": 3,
+    "artifactRetries": 2
+  },
+  "projectRules": {
+    "enabled": true,
+    "autoDiscover": true,
+    "includeGlobal": true,
+    "includeNested": true,
+    "requireAcknowledgement": true,
+    "reviewCompliance": true,
+    "reloadBetweenSteps": true,
+    "additionalFiles": []
+  },
+  "qualityGates": {
+    "mode": "auto",
+    "checks": []
+  }
+}

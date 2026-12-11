@@ -1,0 +1,56 @@
+HELP = '''FORGE v1.12.2 — команды и примеры
+
+ЗАДАЧИ
+  forge permissions    Проверить разрешения исполнителя
+  forge resume ID --unattended  Без интерактивных диалогов
+  <текст>              Создать задачу, спланировать и запросить утверждение
+  /new <текст>         Создать новую задачу явно
+  /file <путь>         Прочитать задачу из файла (пути с пробелами в кавычках)
+  /plan-only <текст>   Составить и проверить план без реализации
+  /tasks               Список задач проекта
+  /recover [ID]        Восстановить проверенный план без модели
+  /resume [ID]         Продолжить задачу; без ID — выбор из списка
+  /plan [ID]           Показать план и этапы
+  /status [ID]         Статус выполнения
+  forge status [ID] --watch  Наблюдение каждые 5 секунд (Ctrl+C — выход)
+  /report [ID]         Итоговый отчёт (после завершения)
+
+QUALITY GATES
+  forge quality discover | configure | refresh | preview | init | list | add | edit | remove | run | status
+  forge quality --help
+
+ДИАГНОСТИКА
+  /doctor [ID]         Окружение; с ID — проверка плана и OpenCode
+  /stats [ID]          Метрики попыток в JSON
+  /logs [ID]           Последние 40 строк последнего лога
+  /diff                Git status и статистика diff относительно HEAD
+  /models [ID]         Модели OpenCode или диагностика моделей задачи
+  /quota               Текущий режим квоты
+  /config              Путь к действующему конфигу
+  /rules               Обнаруженные инструкции
+  /agents              Обнаруженные определения агентов
+  /skills              Обнаруженные skills
+  /workspace           Рабочая директория и Git status
+  /verbose             Переключить подробный вывод
+  /help                Эта справка
+  /exit                Выйти
+
+ЗАПУСК ИЗ ТЕРМИНАЛА
+  forge                         Интерактивный режим
+  forge /path/project           Открыть проект
+  forge -C /path/project --prompt "Fix build"
+  forge --file task.md          Задача из файла
+  forge --plan-only --task "Fix build"
+  forge --continue              Последняя изменённая задача
+  forge --resume                Выбор задачи
+  forge recover ID             Восстановить план без модели
+  forge resume ID --once        Один этап реализации
+  forge --quiet | --verbose | --no-color   Режимы вывода (по отдельности)
+  forge --yes --task "..."      Без интерактивного утверждения; осторожно
+  forge doctor                  Проверка окружения без задачи
+
+Во время работы команды недоступны: Ctrl+C прерывает запуск, /resume продолжает.
+План и рабочая ветка требуют подтверждения (кроме --yes).
+Новые ветки/worktree автоматически не создаются. Артефакты: .forge/<ID>/.
+'''
+HELP += '\nforge versions | forge upgrade /path/to/release | forge rollback [version]\n'

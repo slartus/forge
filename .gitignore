@@ -1,0 +1,15 @@
+.forge/
+.opencode/
+opencode.json
+opencode.jsonc
+.env
+.env.*
+*.pem
+*.key
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+*.zip
