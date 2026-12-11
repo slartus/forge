@@ -160,6 +160,9 @@ def approve(task, yes):
 
 def main(argv=None):
     args=list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == 'sessions':
+        from sessions import cli
+        return cli(args[1:])
     if args and args[0] in ("versions", "rollback", "upgrade"):
         from version_manager import cli
         return cli(args)
@@ -240,12 +243,17 @@ def main(argv=None):
             elif len(tasks)==1: task=tasks[0]
             else: raise ValueError('Specify task ID; use forge tasks')
             if task is None: raise ValueError('Task not found')
+            if a.text in ('resume', 'recover'):
+                from sessions import remember_workspace
+                remember_workspace(root)
             if a.text=='recover': return recover(task)
             if a.text=='report': print((task/'FINAL_REPORT.md').read_text()); return 0
             if a.text!='resume': return engine(root,task,a.text)
         else:
             text=a.file.read_text() if a.file else (a.task if a.task is not None else a.text)
             if not text or not text.strip(): p.error('Provide a task or --file')
+            from sessions import remember_workspace
+            remember_workspace(root)
             slug=re.sub(r'[^a-z0-9]+','-',text.lower()).strip('-')[:55].rstrip('-') or 'task'
             task=base/(slug+'-'+uuid.uuid4().hex[:8]); task.mkdir(); (task/'TASK.md').write_text(text+'\n')
         print('Task:',task.name,flush=True)
@@ -299,7 +307,7 @@ def launch(argv=None):
     if opts.quiet: os.environ['FORGE_QUIET']='1'
     if opts.verbose: os.environ["FORGE_VERBOSE"]="1"
     directory=opts.directory
-    if directory is None and rest and not rest[0].startswith('-'):
+    if directory is None and rest and rest[0] != 'sessions' and not rest[0].startswith('-'):
         candidate=Path(rest[0]).expanduser()
         if candidate.is_dir() or rest[0].startswith(('/', './', '../', '~')):
             directory=candidate; rest.pop(0)

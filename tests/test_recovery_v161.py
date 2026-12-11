@@ -16,7 +16,7 @@ class Recovery(unittest.TestCase):
   self.verdict=self.old/'runs/01/reviewer-test/verdict.json'; self.verdict.parent.mkdir(parents=True); self.verdict.write_text(json.dumps({'status':'APPROVED','summary':'ok'}))
   os.utime(self.new,(2000000000,2000000000))
  def test_recover_cli(self):
-  with patch('forge.project_root',return_value=self.root),patch('forge.engine',side_effect=AssertionError('model')),patch('forge.workspace',side_effect=AssertionError('workspace')): self.assertEqual(main(['recover','a1b2c3d4']),0)
+  with patch('forge.project_root',return_value=self.root),patch('sessions.base',return_value=self.root/'registry'),patch('forge.engine',side_effect=AssertionError('model')),patch('forge.workspace',side_effect=AssertionError('workspace')): self.assertEqual(main(['recover','a1b2c3d4']),0)
   self.assertEqual(len(list((self.task/'steps').glob('*.md'))),23); self.assertFalse((self.task/'APPROVAL.json').exists()); self.assertTrue(self.new.exists())
  def test_resume_prepare(self):
   with patch('forge.engine',side_effect=AssertionError('model')): self.assertTrue(prepare(self.root,self.task))

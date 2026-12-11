@@ -9,6 +9,19 @@ Fix ignored directory replacing a tracked path; preserve staged entries and excl
 
 Python 3.9+, Git, OpenCode, macOS/Linux. Install: `./install.sh forge-ai` (or `./install.sh` for forge). Add `export PATH="$HOME/.forge/bin:$PATH"` to ~/.zshrc and source it. Run from a Git repository: `forge-ai "Fix build and run tests"`. Uses Git root, .forge/task-name-ID, planning and independent review, approval menu, execution and final integration step. `--file`, `--plan-only`, `--yes`, `--once`; `tasks`, `resume ID`, `status ID`, `stats ID`, `report ID`, `models ID`, `doctor ID`. Config: ~/.forge/engine/config.json or full replacement .forge/config.json. No default provider is selected; run setup to choose models. Plan changes invalidate approval. Progress is excluded from digest. Planning/review read-only behavior is prompt-based, not an OS sandbox. Do not run on untrusted repositories or concurrently with other editors/agents. No automatic replan after execution, no cross-project quota coordination, no request-level rate enforcement. Plan limited to 98 implementation steps plus final review. Planning interruption restarts planning on resume with existing draft. Real OpenCode end-to-end not tested. No automatic commits/push (agent instructions, not enforced sandbox). Test: `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
+## Сессии FORGE
+
+`forge sessions` из любой директории показывает полный ID задачи FORGE и путь
+к её рабочей копии. Этот ID можно передать в `forge -C PATH resume ID`.
+В интерактивном режиме доступна команда `/sessions`.
+
+FORGE запоминает рабочие директории в `~/.forge/sessions/workspaces/`
+при создании, возобновлении и восстановлении задач. Чтобы включить в список
+старые задачи из ещё не зарегистрированного проекта, выполните
+`forge -C PATH sessions --register`. Список включает доступные задачи
+зарегистрированных проектов, в том числе перенесённые в отдельный worktree.
+Для просмотра списка OpenCode и модель не запускаются.
+
 ## Замечания во время выполнения
 
 Оставьте Forge работать и из второго терминала в том же проекте выполните:

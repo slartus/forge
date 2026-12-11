@@ -105,7 +105,7 @@ from pathlib import Path
 from terminal_ui import emit as print, enabled
 from engine import DEFAULTS, restricted, project_root, has_git
 
-COMMANDS = ['/setup','/quality','/help','/new','/tasks','/resume','/plan','/status','/stats','/models','/config','/quota','/logs','/diff','/report','/exit','/file','/plan-only','/doctor','/rules','/verbose','/agents','/skills','/workspace']
+COMMANDS = ['/setup','/quality','/help','/new','/tasks','/sessions','/resume','/plan','/status','/stats','/models','/config','/quota','/logs','/diff','/report','/exit','/file','/plan-only','/doctor','/rules','/verbose','/agents','/skills','/workspace']
 
 def root_path():
     return project_root()
@@ -203,6 +203,7 @@ def shell(run, ask=None):
             if cmd=='/setup': invoke(['setup']); continue
             if cmd=='/quality': invoke(['quality',*shlex.split(tail)]); continue
             if cmd=='/tasks': invoke(['tasks']); continue
+            if cmd=='/sessions': invoke(['sessions',*shlex.split(tail)]); continue
             if cmd=='/diff' and not has_git(root): emit('Git unavailable.'); continue
             if cmd=='/diff': subprocess.run(['git','status','--short'],cwd=root); subprocess.run(['git','--no-pager','diff','HEAD','--stat'],cwd=root); continue
             if cmd in ('/config','/quota'):
