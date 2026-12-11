@@ -6,6 +6,11 @@ from terminal_ui import emit as print
 from orchestration import workspace
 from engine import plan_digest, atomic, validate_plan, project_root, has_git, queue_feedback
 HOME=Path(__file__).resolve().parent
+PLANNING_GRANULARITY = {
+    'compact': 'Default to one implementation step for the whole task. Split it only when a distinct result needs independent acceptance before work continues.',
+    'balanced': 'Start with one implementation step. Split it only when an independently verifiable result warrants acceptance before continuing because of a concrete dependency, risk, or execution constraint.',
+    'granular': 'Prefer smaller checkpoints when each delivers an independently verifiable result that warrants acceptance before continuing.',
+}
 
 def progress(path, count):
     path.write_text('# Progress\n\nТекущий шаг: 01. Статус: TODO.\n\n| Step | Status | Paths | Tests | Notes |\n|---|---|---|---|---|\n'+''.join(f'| {i:02} | TODO | — | — | — |\n' for i in range(1,count+1)))
@@ -102,12 +107,18 @@ def prepare(root, task, feedback=''):
             (stage/n).write_text('Planning only. No source changes. Review plan artifacts, not implementation.\n')
         progress(stage/'PROGRESS.md',1)
         mode=config(root)[1].get('planningGranularity','balanced')
-        if mode not in ('compact','balanced','granular'): raise ValueError('Invalid planningGranularity')
+        if mode not in PLANNING_GRANULARITY: raise ValueError('Invalid planningGranularity')
         (stage/'steps/01-step.md').write_text(f'''# {'PLAN REVISION' if feedback else 'Planning and independent plan review'}
 Read original task at {task/'TASK.md'}. Project: {root}.
 Write plan ONLY under absolute path {target}. Do not inspect FORGE internals or modify source, Git index or dependencies. Preserve existing audit and draft when revising. User feedback: {feedback or 'none'}.
 {('Previous reviewed plan (read only): '+str(stage/'previous')+'. Read its four documents and steps directly. Do not glob task history. Preserve audit unless evidence requires changes. The NEW draft starts with audit only and an empty steps directory. Write the new documents and numbered steps directly; no deletion or shell discovery is needed. Reviewer compares old and new coverage, verifies changed claims and overall integrity.') if feedback else ''}
-Create AUDIT.md, README.md, ARCHITECTURE.md, PROTOCOL.md and contiguous steps/01-step.md through NN-step.md (1–98). Granularity: {mode}. Group related changes and shared tests; justify separate steps by risk, dependencies or context. Avoid empty steps and separate commits/PRs unless requested. Each step: goal, scope, acceptance, tests, dependencies and handoff. No final integration step (runner adds it). Reviewer checks coverage, factual claims, granularity and feasibility independently. User-facing comments in Russian.\n''')
+Create AUDIT.md, README.md, ARCHITECTURE.md, PROTOCOL.md and contiguous steps/01-step.md through NN-step.md (1–98).
+
+Planner. Granularity {mode}. {PLANNING_GRANULARITY[mode]}
+Keep code, tests, configuration, packaging and documentation for the same result together across files, layers and modules. Investigate existing behavior and contracts in AUDIT.md during planning. A layer boundary, research alone, or a repeated build/check for the same result is insufficient reason for a step. For each boundary in a multi-step plan, explain in README.md what can be accepted independently and why acceptance matters before moving on.
+Each step specifies goal, scope, acceptance, tests, dependencies and handoff. Avoid empty steps and separate commits/PRs unless requested. The runner adds the final integration step.
+
+Independent reviewer. Check coverage, factual claims and feasibility. Apply the same granularity rule to every boundary. Return CHANGES_REQUESTED if the plan splits one result without a concrete reason for independent acceptance. Name the steps to merge and the result they should deliver together. User-facing comments in Russian.\n''')
         if engine(root,stage,'run',once=True,planning=True):
             if feedback: print('[PLAN] REVISION_FAILED; previous published plan retained')
             return False
