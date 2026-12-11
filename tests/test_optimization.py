@@ -8,8 +8,8 @@ class OptimizationTests(unittest.TestCase):
  def test_context(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d); (p/'steps').mkdir(); s=p/'steps/01-step.md'; s.touch(); (p/'TASK.md').touch(); (p/'secret.log').touch()
-   self.assertEqual(role_context(p,s,'executor',True,False)['documents'],[str(s)])
-   self.assertNotIn(str(p/'secret.log'),role_context(p,s,'reviewer',False,True)['documents'])
+   self.assertEqual(role_context(p,s,'executor',True,False)['documents'],[str(s.resolve())])
+   self.assertNotIn(str((p/'secret.log').resolve()),role_context(p,s,'reviewer',False,True)['documents'])
  def test_stats(self):
   s=summarize([{'role':'executor','tokens':{'input':3},'durationSeconds':2},{'role':'reviewer','tokens':None}]); self.assertEqual(s['total']['tokens']['input'],3); self.assertEqual(s['total']['missingTokenMetrics'],1)
  def test_diff(self):

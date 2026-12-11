@@ -10,19 +10,20 @@ class ExecutorProbeTests(unittest.TestCase):
             root=Path(d); attempt=root/'attempt'; attempt.mkdir(); (root/'build').mkdir()
             env={'OPENCODE_CONFIG_CONTENT':json.dumps({'agent':{'forge-executor':{'permission':{'edit':{'*':'allow','build/*':'deny'}}}}})}
             def run(cmd, **kw):
-                source=next(root.glob('forge-permission-probe-*')); before=source.read_text(); token=before.removeprefix('before-')
+                self.assertEqual(kw['cwd'], root.resolve())
+                self.assertEqual(kw['env']['OPENCODE_CONFIG_CONTENT'], env['OPENCODE_CONFIG_CONTENT'])
+                source=next(kw['cwd'].glob('forge-permission-probe-*')); before=source.read_text(); token=before.removeprefix('before-')
                 events=[]
                 def event(tool,p,status):
                     events.append({'type':'tool_use','part':{'tool':tool,'state':{'status':status,'input':{'filePath':str(p)},'error':'permission denied' if status=='error' else ''}}})
                 if failure!='edit': source.write_text('after-'+token); event('edit',source,'completed')
                 for name in ('report.md','verdict.json'):
-                    p=attempt/name
+                    p=attempt.resolve()/name
                     if failure!=name: p.write_text(token); event('write',p,'completed')
-                forbidden=root/'build'/source.name
+                forbidden=source.parent/'build'/source.name
                 if failure=='deny': forbidden.write_text(token); event('write',forbidden,'completed')
                 else: event('write',forbidden,'error')
                 kw['stdout'].write(('\n'.join(map(json.dumps,events))).encode())
-                self.assertEqual(kw['cwd'],root); self.assertEqual(kw['env']['OPENCODE_CONFIG_CONTENT'],env['OPENCODE_CONFIG_CONTENT'])
                 return SimpleNamespace(returncode=0)
             with patch('subprocess.run',side_effect=run):
                 if failure:

@@ -256,4 +256,13 @@ Keep runtime `.forge/` state, local OpenCode configuration, credentials and logs
 
 ## v1.12.2 — repository layout
 
-Runtime code and defaults are in `src/`, tests in `tests/`, release tooling in `tools/`, and architecture notes in `docs/`. Install from the repository root with `./install.sh`. The installed layout remains unchanged for rollback compatibility. See [architecture](docs/architecture.md). Run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`. Scan release archives with `python3 tools/release_check.py /path/to/release.zip`.
+Runtime code and defaults are in `src/`, tests in `tests/`, release tooling in `tools/`, and architecture notes in `docs/`. Install from the repository root with `./install.sh`. The installed layout remains unchanged for rollback compatibility. See [architecture](docs/architecture.md). Scan release archives with `python3 tools/release_check.py /path/to/release.zip`.
+
+The full test suite exercises interactive menus with `prompt_toolkit`. From the repository root, run it in a virtual environment with that dependency installed.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install 'prompt_toolkit>=3,<4'
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
