@@ -1,4 +1,6 @@
-HELP = '''FORGE v1.12.2 — команды и примеры
+from version_manager import VERSION
+
+HELP = f'''FORGE v{VERSION} — команды и примеры
 
 ЗАДАЧИ
   forge permissions    Проверить разрешения исполнителя
@@ -52,5 +54,7 @@ QUALITY GATES
 Во время работы команды недоступны: Ctrl+C прерывает запуск, /resume продолжает.
 План и рабочая ветка требуют подтверждения (кроме --yes).
 Новые ветки/worktree автоматически не создаются. Артефакты: .forge/<ID>/.
+Уведомления показывают проект и ID задачи. На macOS с terminal-notifier
+в PATH клик открывает папку задачи в Finder.
 '''
 HELP += '\nforge versions | forge upgrade /path/to/release | forge rollback [version]\n'

@@ -6,7 +6,17 @@ Fix ignored directory replacing a tracked path; preserve staged entries and excl
 Исправлено создание снимка при игнорируемой директории `.forge`.
 
 # FORGE v1.1 — preview
+
 Python 3.9+, Git, OpenCode, macOS/Linux. Install: `./install.sh forge-ai` (or `./install.sh` for forge). Add `export PATH="$HOME/.forge/bin:$PATH"` to ~/.zshrc and source it. Run from a Git repository: `forge-ai "Fix build and run tests"`. Uses Git root, .forge/task-name-ID, planning and independent review, approval menu, execution and final integration step. `--file`, `--plan-only`, `--yes`, `--once`; `tasks`, `resume ID`, `status ID`, `stats ID`, `report ID`, `models ID`, `doctor ID`. Config: ~/.forge/engine/config.json or full replacement .forge/config.json. No default provider is selected; run setup to choose models. Plan changes invalidate approval. Progress is excluded from digest. Planning/review read-only behavior is prompt-based, not an OS sandbox. Do not run on untrusted repositories or concurrently with other editors/agents. No automatic replan after execution, no cross-project quota coordination, no request-level rate enforcement. Plan limited to 98 implementation steps plus final review. Planning interruption restarts planning on resume with existing draft. Real OpenCode end-to-end not tested. No automatic commits/push (agent instructions, not enforced sandbox). Test: `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
+## Уведомления
+
+Уведомления Forge показывают имя рабочей папки проекта, ID задачи и событие.
+События планирования помечены отдельно. На macOS, если `terminal-notifier`
+доступен в `PATH`, клик по баннеру открывает папку задачи в Finder, включая
+уведомления о планировании. Встроенный баннер macOS без этой утилиты показывает
+тот же контекст, но переход к задаче недоступен. Настройки `notifications`
+в конфигурации управляют баннерами, звуком терминала, заголовком окна и озвучкой.
 
 ## v1.1 Interactive
 Run `forge` without arguments in a terminal to open the interactive shell. Enter a task or `/help`. `/resume`, `/tasks`, `/plan`, `/stats`, `/logs`, `/diff`, `/config`, `/quota`, `/models`, `/doctor`, `/report`, `/new`, `/file`, `/plan-only`, `/exit` are available. Commands run in the foreground: while an agent is active, output streams directly from the existing engine; use Ctrl+C to interrupt, then `/resume`. Slash commands are available between runs, not during active execution. Approval remains the original letter-based menu. Optional rich and prompt_toolkit are installed in a dedicated venv; plain input/output fallback is available. Existing config is preserved. No full-screen dashboard or live slash-command processing yet. Engine and config are unchanged from v1.0.

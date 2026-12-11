@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 
 import quality_gates
+from version_manager import VERSION
 from orchestration import select_agent, activity
 from optimization import role_context, budget, summarize, rule_snapshot, revision_diff
 from accounting import span, timing, task_root, comparison
@@ -187,22 +188,42 @@ def read_metrics(log):
         count+=1
     return dict(toolEvents=tools,compactions=compactions,**outcomes.summary(),tokens=totals if count else None, measuredSteps=count, peakInputEstimate=peak if count else None)
 
-def notify(c, event, message):
+def notify(c, event, message, *, root, plan, planning=False):
     n = c['notifications']
     if not n['enabled'] or not n.get(event): return
+    task = task_root(plan) if planning else plan
+    # Keep path text on one line and out of terminal control sequences.
+    project = re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', root.name or str(root))
+    task_label = re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', task.name or str(task))
+    title = f'FORGE · {project}'
+    message = f'Planning · {message}' if planning else message
+    summary = f'{task_label} · {message}'
     if sys.stdout.isatty():
         if n['terminalBell']:
             print('\a' * max(0, min(10, int(n['bellCount']))), end='', flush=True)
         if n['windowTitle']:
-            print('\033]0;' + re.sub(r'[\x00-\x1f\x7f]', '', message) + '\007', end='', flush=True)
+            print('\033]0;' + re.sub(r'[\x00-\x1f\x7f-\x9f]', '', f'{title} · {summary}') + '\007', end='', flush=True)
     if sys.platform == 'darwin':
-        commands = []
+        def launch(cmd):
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True
+            except OSError:
+                return False
+
         if n['macosNotification']:
-            commands.append(['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title "FORGE"', '-e', 'end run', message])
-        if n['voice']: commands.append(['say', message])
-        for cmd in commands:
-            try: subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            except OSError: pass
+            notifier = shutil.which('terminal-notifier')
+            if not notifier or not launch([
+                notifier, '-title', title, '-subtitle', f'Task · {task_label}',
+                '-message', message, '-open', task.as_uri(),
+            ]):
+                launch([
+                    'osascript', '-e', 'on run argv',
+                    '-e', 'display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)',
+                    '-e', 'end run', message, title, f'Task · {task_label}',
+                ])
+        if n['voice']:
+            launch(['say', f'{project} · {summary}'])
 
 def validate_plan(steps, state, progress_text):
     ids = {int(x.name[:2]) for x in steps}
@@ -420,6 +441,8 @@ def main():
     with busy("Resolving project workspace"):
         root = project_root()
         plan = (root / a.plan).resolve()
+    def announce(event, message):
+        notify(c, event, message, root=root, plan=plan, planning=a.planning)
     def discover_steps():
         return sorted((plan / 'steps').glob('[0-9][0-9]-step.md'))
     os.environ["FORGE_TIMING_FILE"]=str(task_root(plan)/"timing.jsonl")
@@ -631,7 +654,7 @@ def main():
                     if report.exists(): report.rename(attempt / f'report-before-{launch}.md')
                     print(f'{prefix} {labels[role]} — attempt {launch} ({model})', flush=True)
                     log = attempt / f'output-{launch}.log'
-                    state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion='1.12.2', agentStartedAt=time.time())
+                    state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion=VERSION, agentStartedAt=time.time())
                     save()
                     started = time.monotonic()
                     with span("agent"):
@@ -641,7 +664,7 @@ def main():
                     if metrics.get('tokens'):
                         t=metrics['tokens']; denominator=t['input']+t['cacheRead']+t['cacheWrite']
                         metrics['cacheReadShareEstimate']=t['cacheRead']/denominator if denominator else None
-                    metrics.update(forgeVersion="1.12.2",step=n,role=role,roleLabel=labels[role],waitSeconds=round(wait_seconds,2),promptBytes=len(message.encode()),requestedModel=model,quotaGroup=model_group(c,model),durationSeconds=round(time.monotonic()-started,2),exitCode=rc,quotaError=quota_error(reason),attempt=attempt.name,launch=launch)
+                    metrics.update(forgeVersion=VERSION,step=n,role=role,roleLabel=labels[role],waitSeconds=round(wait_seconds,2),promptBytes=len(message.encode()),requestedModel=model,quotaGroup=model_group(c,model),durationSeconds=round(time.monotonic()-started,2),exitCode=rc,quotaError=quota_error(reason),attempt=attempt.name,launch=launch)
                     atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
                     session = found or session
                     if session: atomic(attempt / 'session.txt', session+'\n')
@@ -699,7 +722,7 @@ def main():
                         print(f'[{n}] Immediate fallback ({kind}): {model}',flush=True)
                         continue
                     if quota_error(reason):
-                        if quota_started is None: notify(c, 'onQuotaExhausted', f'Step {n}: shared quota exhausted')
+                        if quota_started is None: announce('onQuotaExhausted', f'Step {n}: shared quota exhausted')
                         quota_started = quota_started or time.time()
                         policy = 'WAIT' if os.environ.get('FORGE_UNATTENDED')=='1' else c['quotaPolicy']
                         if policy == 'ASK_USER':
@@ -820,9 +843,9 @@ def main():
                 if state['current'] is None: raise
                 state['current']['status'] = 'PAUSED' if isinstance(e, QuotaPause) else 'BLOCKED'; state['current']['reason'] = str(e) or 'Interrupted'; save()
                 print(f'[{n}] {state["current"]["status"]}: {state["current"]["reason"]}', file=sys.stderr)
-                notify(c, 'onBlocked', f'Step {n}: {state["current"]["status"]}')
+                announce('onBlocked', f'Step {n}: {state["current"]["status"]}')
                 return 1
-            notify(c, 'onStepAccepted', f'Step {n} ACCEPTED' + (f' — next step in {step_delay}s; Ctrl+C to stop' if not a.once and step_delay and any(x.name[:2] not in state['accepted'] for x in discover_steps()) else ''))
+            announce('onStepAccepted', f'Step {n} ACCEPTED' + (f' — next step in {step_delay}s; Ctrl+C to stop' if not a.once and step_delay and any(x.name[:2] not in state['accepted'] for x in discover_steps()) else ''))
             if a.once: return 0
             if step_delay and any(x.name[:2] not in state['accepted'] for x in discover_steps()):
                 print(f'[{n}] Safe pause: {step_delay}s before next step. Ctrl+C to stop safely.', flush=True)
@@ -834,7 +857,7 @@ def main():
                     print('\nStopped safely between steps. Run bootstrap.py resume to continue.', flush=True)
                     return 130
         print('All steps accepted.')
-        notify(c, 'onCompleted', 'All steps accepted')
+        announce('onCompleted', 'All steps accepted')
     return 0
 
 if __name__ == '__main__':

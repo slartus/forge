@@ -1,4 +1,4 @@
-from version_manager import global_config
+from version_manager import VERSION, global_config
 """Interactive foreground shell; engine retains ownership of execution and state."""
 import json, os, shlex, subprocess, sys
 from contextvars import ContextVar
@@ -146,9 +146,9 @@ def shell(run, ask=None):
         from rich.panel import Panel
         console=Console(no_color=not enabled(), color_system=None if not enabled() else "auto")
         emit=lambda s: console.print(s,markup=False,highlight=False)
-        console.print(Panel(f'{root}\nType a task or /help',title='FORGE v1.12.2',border_style='cyan'))
+        console.print(Panel(f'{root}\nType a task or /help',title=f'FORGE v{VERSION}',border_style='cyan'))
     except ImportError:
-        emit=print; emit(f'FORGE v1.12.2 | {root}')
+        emit=print; emit(f'FORGE v{VERSION} | {root}')
     if ask is None:
         try:
             from prompt_toolkit import PromptSession
