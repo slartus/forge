@@ -192,18 +192,21 @@ def choose_unfinished(items):
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             details = 'Прогресс недоступен · PROGRESS.md: —'
         if details is not None:
-            choices.append(task)
-            print(f'{len(choices)}. {task.name} · {details}')
+            choices.append((task, details))
     if not choices:
         print('В проекте нет незавершённых задач.')
         return None
+    if len(choices) == 1:
+        return choices[0][0]
+    for i, (task, details) in enumerate(choices, 1):
+        print(f'{i}. {task.name} · {details}')
     if not can_prompt():
         raise ValueError('Укажите ID задачи: forge resume ID')
     try:
         value = read_prompt('Номер задачи (Enter — отмена): ').strip()
     except (EOFError, KeyboardInterrupt):
         return None
-    return next((task for i, task in enumerate(choices, 1) if str(i) == value), None)
+    return next((task for i, (task, _) in enumerate(choices, 1) if str(i) == value), None)
 
 def shell(run, ask=None):
     root=root_path()

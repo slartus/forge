@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
-from interactive import shell
+from interactive import choose_unfinished, resume_details, shell
 from forge import main
 class InteractiveTests(unittest.TestCase):
     def test_dispatch(self):
@@ -38,10 +38,23 @@ class InteractiveTests(unittest.TestCase):
                 os.utime(progress, (stamp, stamp))
             output = io.StringIO()
             with patch('forge.project_root', return_value=root), patch('forge.has_git', return_value=False), \
-                    patch('interactive.can_prompt', return_value=True), patch('interactive.read_prompt', return_value='1'), \
+                    patch('interactive.can_prompt', return_value=False), patch('interactive.read_prompt') as prompt, \
                     patch('sessions.remember_workspace'), patch('forge.workspace', return_value=None) as workspace, \
                     redirect_stdout(output):
                 self.assertEqual(main(['resume']), 0)
             workspace.assert_called_once_with(root, root/'.forge/pending', False)
-            self.assertIn('1. pending · Шаг 02 · PROGRESS.md: 2024-01-02 03:04:05', output.getvalue())
+            prompt.assert_not_called()
+            self.assertEqual(resume_details(root/'.forge/pending'), 'Шаг 02 · PROGRESS.md: 2024-01-02 03:04:05')
+            self.assertNotIn('PROGRESS.md', output.getvalue())
             self.assertNotIn('finished', output.getvalue())
+
+    def test_multiple_unfinished_tasks_still_prompt_for_selection(self):
+        tasks = [Path('task-one'), Path('task-two')]
+        output = io.StringIO()
+        with patch('interactive.resume_details', return_value='Планирование · PROGRESS.md: —'), \
+                patch('interactive.can_prompt', return_value=True), \
+                patch('interactive.read_prompt', return_value='2') as prompt, redirect_stdout(output):
+            self.assertEqual(choose_unfinished(tasks), tasks[1])
+        prompt.assert_called_once()
+        self.assertIn('1. task-one · Планирование · PROGRESS.md: —', output.getvalue())
+        self.assertIn('2. task-two · Планирование · PROGRESS.md: —', output.getvalue())

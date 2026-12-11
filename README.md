@@ -328,7 +328,7 @@ Keep runtime `.forge/` state, local OpenCode configuration, credentials and logs
 
 Runtime code and defaults are in `src/`, tests in `tests/`, release tooling in `tools/`, and architecture notes in `docs/`. Install from the repository root with `./install.sh`. The installed layout remains unchanged for rollback compatibility. See [architecture](docs/architecture.md). Scan release archives with `python3 tools/release_check.py /path/to/release.zip`.
 
-`forge resume`, `forge --resume` и `/resume` без ID показывают незавершённые задачи текущего проекта. В списке указан текущий или следующий непринятый шаг и время изменения `PROGRESS.md` по местному времени. Задачи без опубликованного плана помечены как планирование. Чтобы продолжить, выберите номер задачи. Enter без номера отменяет выбор. Для прямого запуска используйте `forge resume ID`.
+`forge resume`, `forge --resume` и `/resume` без ID продолжают единственную незавершённую задачу текущего проекта сразу. Если задач несколько, FORGE показывает список, где указан текущий или следующий непринятый шаг и время изменения `PROGRESS.md` по местному времени. Задачи без опубликованного плана помечены как планирование. В списке выберите номер задачи. Enter без номера отменяет выбор. Для прямого запуска используйте `forge resume ID`.
 
 Если проверка прогресса планирования завершилась ошибкой, откройте указанный `PROGRESS.md`. Единственная строка этапа должна начинаться с `| 01 | DONE |` после завершения работы планировщика. Пояснения указываются в колонке Notes. В `VALIDATION.json` сохранены распознанные статусы.
 
