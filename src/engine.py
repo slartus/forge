@@ -850,6 +850,13 @@ def main():
                         print(f'{prefix} RECOVERED executor artifacts; independent review required', flush=True)
                     else:
                         recovered = None
+                        if a.planning:
+                            user_prompt += (
+                                '\nВ PROGRESS.md обнови существующую строку этапа планирования. '
+                                'При DONE строка должна начинаться буквально с `| 01 | DONE |`. '
+                                'Оставь в ячейке Step только 01, без пояснений. '
+                                'Пояснения запиши в Notes. Не добавляй строки этапов реализации.'
+                            )
                         v, report, used_model = agent('executor', executor_models, common + f'\nВыполни только этап {n}, проверь критерии, запусти тесты, обнови PROGRESS.md без ACCEPTED. Предыдущие замечания: {feedback or "нет"}. Допустимые status: DONE, BLOCKED.' + user_prompt)
                     if v['status'] != 'DONE': raise RuntimeError(v['summary'])
                     if not a.planning and step_feedback(feedback_path) != notes:
@@ -872,7 +879,11 @@ def main():
                         if evidence['sourceChanges']:
                             raise RuntimeError('Planning modified project files; see VALIDATION.json')
                         if not evidence['progressValid']:
-                            raise RuntimeError('Planning progress invalid; see VALIDATION.json')
+                            raise RuntimeError(
+                                'Planning progress invalid. Expected exactly one step row in '
+                                f'{evidence["progressPath"]}, starting with | 01 | DONE |. '
+                                'See VALIDATION.json for parsed statuses.'
+                            )
                         validation_prompt = '\nMechanical checks already performed by FORGE: '+json.dumps(evidence,ensure_ascii=True)+'\nDo not repeat file discovery, numbering, audit byte comparison, progress or Git status checks. Null means unavailable, not passed. Independently review semantic coverage, architecture, acceptance criteria and changed factual claims.'
                     gate_failures = []
                     if not a.planning and c['qualityGates']['mode'] == 'auto' and (c['qualityGates']['checks'] or c['qualityGates'].get('gradleDiscovery')):
