@@ -17,6 +17,7 @@ import time
 import signal
 import selectors
 import random
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
@@ -267,6 +268,38 @@ def atomic(path, content):
         f.write(content)
         tmp = f.name
     os.replace(tmp, path)
+
+
+@contextmanager
+def feedback_lock(runs):
+    with (runs / 'feedback.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def step_feedback(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+
+
+def queue_feedback(task, message):
+    runs = task / 'runs'
+    statefile = runs / 'state.json'
+    if not message.strip():
+        raise ValueError('Feedback must contain text')
+    if not statefile.is_file():
+        raise ValueError('Task execution has not started yet')
+    with feedback_lock(runs):
+        state = json.loads(statefile.read_text())
+        pending = next((p.name[:2] for p in sorted((task / 'steps').glob('[0-9][0-9]-step.md'))
+                        if p.name[:2] not in state['accepted']), None)
+        if pending is None:
+            raise ValueError('All steps are accepted; create a new task for this feedback')
+        path = runs / f'feedback-{pending}.json'
+        atomic(path, json.dumps([*step_feedback(path), message.strip()], ensure_ascii=False))
+        return pending
 
 
 def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, activity_label="OpenCode"):
@@ -553,6 +586,7 @@ def main():
             step = next((x for x in steps if x.name[:2] not in state['accepted']), None)
             if step is None: break
             n = step.name[:2]
+            feedback_path = runs / f'feedback-{n}.json'
             available = {m for m in catalog() if healthy(m)}
             executor_models = candidates(c,'executor',a.model,available)
             reviewer_models = candidates(c,'reviewer',a.review_model,available,executor_models[0])
@@ -781,15 +815,25 @@ def main():
                 elif not a.planning: common += '\nGit недоступен: проверяй фактические файлы и тесты без Git diff; не инициализируй Git без запроса.'
                 recovered = recover_delegation(folder, previous, n, rules_cfg['enabled'] and rules_cfg['requireAcknowledgement']) if not a.planning else None
                 for i in range(1, a.max_reviews+1):
-                    if recovered is not None:
+                    notes = [] if a.planning else step_feedback(feedback_path)
+                    user_prompt = ''
+                    if notes:
+                        print(f'{prefix} Applying {len(notes)} user feedback message(s)', flush=True)
+                        user_prompt = '\nЗамечания пользователя к реализации в порядке поступления:\n' + '\n'.join(f'- {note}' for note in notes)
+                        user_prompt += '\nУчти замечания к уже изменённому коду в рамках утверждённой задачи, даже если этот код относится к принятому этапу. Если замечание требует изменить план или выйти за его рамки, верни BLOCKED с объяснением.'
+                    if recovered is not None and not notes:
                         v, report, used_model = recovered
                         used_model = used_model or executor_models[0]
                         state['current']['recoveryReason'] = previous.get('recoveryReason', previous.get('reason', '')); save()
                         recovered = None
                         print(f'{prefix} RECOVERED executor artifacts; independent review required', flush=True)
                     else:
-                        v, report, used_model = agent('executor', executor_models, common + f'\nВыполни только этап {n}, проверь критерии, запусти тесты, обнови PROGRESS.md без ACCEPTED. Предыдущие замечания: {feedback or "нет"}. Допустимые status: DONE, BLOCKED.')
+                        recovered = None
+                        v, report, used_model = agent('executor', executor_models, common + f'\nВыполни только этап {n}, проверь критерии, запусти тесты, обнови PROGRESS.md без ACCEPTED. Предыдущие замечания: {feedback or "нет"}. Допустимые status: DONE, BLOCKED.' + user_prompt)
                     if v['status'] != 'DONE': raise RuntimeError(v['summary'])
+                    if not a.planning and step_feedback(feedback_path) != notes:
+                        print(f'{prefix} New user feedback; retrying execution', flush=True)
+                        continue
                     if a.planning and (plan/'DRAFT.json').exists():
                         from forge import draft_files
                         draft_files(Path(json.loads((plan/'DRAFT.json').read_text())['path']))
@@ -826,19 +870,30 @@ def main():
                             feedback = 'Required quality gates failed: '+str(evidence_path)+' '+json.dumps(gate_failures,ensure_ascii=False)
                             state['current']['feedback']=feedback; save()
                             continue
-                    v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты; для реализации проверь код и git diff, включая новые файлы. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.')
+                    review_notes = user_prompt + '\nПроверь, что каждое замечание учтено, прежде чем вернуть APPROVED.' if notes else ''
+                    v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты; для реализации проверь код и git diff, включая новые файлы. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.' + review_notes)
+                    if v['status'] == 'BLOCKED': raise RuntimeError(v['summary'])
+                    with nullcontext() if a.planning else feedback_lock(runs):
+                        if not a.planning and step_feedback(feedback_path) != notes:
+                            print(f'{prefix} New user feedback; retrying execution', flush=True)
+                            continue
+                        if v['status'] == 'APPROVED':
+                            if reviewed_target is not None:
+                                if draft_digest(reviewed_target)!=reviewed_digest: raise RuntimeError('Draft changed during review')
+                                atomic(plan/'REVIEW_DIGEST.json',json.dumps({'sha256':reviewed_digest}))
+                            state['accepted'].append(n); state['current'] = None; save()
                     if v['status'] == 'APPROVED':
-                        if reviewed_target is not None:
-                            if draft_digest(reviewed_target)!=reviewed_digest: raise RuntimeError('Draft changed during review')
-                            atomic(plan/'REVIEW_DIGEST.json',json.dumps({'sha256':reviewed_digest}))
-                        state['accepted'].append(n); state['current'] = None; save(); progress()
+                        progress()
                         print(f'{prefix} ACCEPTED', flush=True); break
                     if v['status'] != 'CHANGES_REQUESTED': raise RuntimeError(v['summary'])
                     print(f'[{n}] CHANGES REQUESTED: {v["summary"][:240]}', flush=True)
                     state['current'].pop('recoveryReason', None)
                     feedback = f'{v["summary"]}\nПодробности: {review}'
                     state['current']['feedback'] = feedback; save()
-                else: raise RuntimeError('Review iteration limit reached')
+                else:
+                    if not a.planning and step_feedback(feedback_path):
+                        raise RuntimeError('Review iteration limit reached; feedback retained. Use forge resume to continue.')
+                    raise RuntimeError('Review iteration limit reached')
             except (Exception, KeyboardInterrupt) as e:
                 if state['current'] is None: raise
                 state['current']['status'] = 'PAUSED' if isinstance(e, QuotaPause) else 'BLOCKED'; state['current']['reason'] = str(e) or 'Interrupted'; save()

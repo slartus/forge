@@ -9,6 +9,29 @@ Fix ignored directory replacing a tracked path; preserve staged entries and excl
 
 Python 3.9+, Git, OpenCode, macOS/Linux. Install: `./install.sh forge-ai` (or `./install.sh` for forge). Add `export PATH="$HOME/.forge/bin:$PATH"` to ~/.zshrc and source it. Run from a Git repository: `forge-ai "Fix build and run tests"`. Uses Git root, .forge/task-name-ID, planning and independent review, approval menu, execution and final integration step. `--file`, `--plan-only`, `--yes`, `--once`; `tasks`, `resume ID`, `status ID`, `stats ID`, `report ID`, `models ID`, `doctor ID`. Config: ~/.forge/engine/config.json or full replacement .forge/config.json. No default provider is selected; run setup to choose models. Plan changes invalidate approval. Progress is excluded from digest. Planning/review read-only behavior is prompt-based, not an OS sandbox. Do not run on untrusted repositories or concurrently with other editors/agents. No automatic replan after execution, no cross-project quota coordination, no request-level rate enforcement. Plan limited to 98 implementation steps plus final review. Planning interruption restarts planning on resume with existing draft. Real OpenCode end-to-end not tested. No automatic commits/push (agent instructions, not enforced sandbox). Test: `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
+## Замечания во время выполнения
+
+Оставьте Forge работать и из второго терминала в том же проекте выполните:
+
+```sh
+forge feedback a1b2c3d4 "В src/example.py верни пустой список при пустом вводе"
+```
+
+ID можно узнать через `forge tasks`. Команда показывает номер этапа, к
+которому добавлено замечание. Во время выполнения это текущий непринятый
+этап, а на паузе между этапами — следующий. После остановки Forge можно
+добавить замечания той же командой `forge feedback ID "текст"`. Затем
+запустите `forge resume ID`: исполнитель получит все замечания к
+непринятому этапу в порядке поступления уже в первой попытке. Для
+полностью завершённой задачи создайте новую задачу.
+
+Активный вызов OpenCode завершается обычным образом. Если во время работы
+исполнителя или ревьюера пришло замечание, Forge передаёт его исполнителю
+в следующей попытке и требует независимого ревью перед принятием этапа.
+Замечания применяются в рамках утверждённой задачи, включая исправления
+кода из принятых этапов. Изменение требований за рамками плана требует
+новой задачи.
+
 ## Уведомления
 
 Уведомления Forge показывают имя рабочей папки проекта, ID задачи и событие.

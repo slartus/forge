@@ -4,7 +4,7 @@ import argparse, fcntl, json, os, re, subprocess, sys, time, uuid, shutil
 from pathlib import Path
 from terminal_ui import emit as print
 from orchestration import workspace
-from engine import plan_digest, atomic, validate_plan, project_root, has_git
+from engine import plan_digest, atomic, validate_plan, project_root, has_git, queue_feedback
 HOME=Path(__file__).resolve().parent
 
 def progress(path, count):
@@ -167,6 +167,23 @@ def main(argv=None):
         from quality_cli import cli
         from interactive import read_prompt
         return cli(project_root(),args[1:],ask=read_prompt)
+    if args and args[0] == 'feedback':
+        parser = argparse.ArgumentParser(
+            prog='forge feedback', description='Queue a code correction for the next unaccepted step')
+        parser.add_argument('id', metavar='ID')
+        parser.add_argument('message', metavar='TEXT')
+        feedback = parser.parse_args(args[1:])
+        base = project_root() / '.forge'
+        if base.is_symlink(): raise ValueError('Symlink workspace not allowed')
+        task = resolve_task([p for p in base.glob('*') if p.is_dir() and not p.is_symlink()
+                             and (p / 'TASK.md').is_file()], feedback.id)
+        if task is None: raise ValueError('Task not found; use forge tasks')
+        redirect = task / 'WORKSPACE_REDIRECT.json'
+        if redirect.exists():
+            task = Path(json.loads(redirect.read_text())['root']) / '.forge' / task.name
+        step = queue_feedback(task, feedback.message)
+        print(f'[{task.name}] Feedback queued for step {step}', flush=True)
+        return 0
     p=argparse.ArgumentParser(description='FORGE autonomous task runner'); p.add_argument('text',nargs='?'); p.add_argument('id',nargs='?'); p.add_argument('--latest',action='store_true',help=argparse.SUPPRESS); p.add_argument('--task'); p.add_argument('--file',type=Path); p.add_argument('--unattended',action='store_true'); p.add_argument('--yes',action='store_true'); p.add_argument('--plan-only',action='store_true'); p.add_argument('--once',action='store_true'); p.add_argument('--watch',action='store_true'); a=p.parse_args(argv)
     if a.unattended: os.environ['FORGE_UNATTENDED']='1'
     if os.environ.get('FORGE_UNATTENDED')=='1': a.yes=True
