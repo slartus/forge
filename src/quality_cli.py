@@ -30,8 +30,12 @@ def cli(root, args, ask=input):
     from engine import atomic
     p=argparse.ArgumentParser(prog='forge quality')
     sub=p.add_subparsers(dest='action',required=True)
+    help_text = {
+        'refresh': 'Discover Gradle tasks in the current workspace and save a candidate catalog',
+        'configure': 'Approve the Gradle catalog for automatic checks in the current workspace',
+    }
     for name in ('list','status','init','run','add','edit','remove','discover','refresh','configure','preview'):
-        q=sub.add_parser(name)
+        q=sub.add_parser(name, help=help_text.get(name))
         if name in ('add','edit','remove'): q.add_argument('id')
         if name in ('add','edit'):
             q.add_argument('--type'); q.add_argument('--stage',choices=['step','final']); q.add_argument('--steps',nargs='+'); q.add_argument('--timeout',type=int); q.add_argument('--optional',action='store_true'); q.add_argument('--required',action='store_true'); q.add_argument('--command'); q.add_argument('--manual',action='store_true')

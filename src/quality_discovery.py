@@ -78,10 +78,18 @@ def select(registry, paths, final=False):
         checks.append({'id':'gradle-'+hashlib.sha256(t.encode()).hexdigest()[:16],'type':'build' if ':compile' in t else 'unit','stage':'final' if final else 'step','required':True,'argv':['./gradlew',t],'timeoutSeconds':1800})
     return checks,sorted(set(gaps))
 
+def require_fresh_catalog(cfg, root):
+    registry = cfg.get('gradleDiscovery')
+    if registry and registry['fingerprint'] != fingerprint(root):
+        raise ValueError(
+            f'Gradle catalog stale in {root}. In that workspace run '
+            'forge quality refresh, then forge quality configure and resume.'
+        )
+
 def effective(cfg,root,paths,final):
     registry=cfg.get('gradleDiscovery')
     if not registry: return cfg,[]
-    if registry['fingerprint']!=fingerprint(root): raise ValueError('Gradle catalog stale; run forge quality refresh and configure')
+    require_fresh_catalog(cfg, root)
     checks,gaps=select(registry,paths,final)
     result=dict(cfg,checks=list(cfg['checks']))
     existing={tuple(c.get('argv') or []) for c in result['checks'] if c.get('stage','final')==('final' if final else 'step')}

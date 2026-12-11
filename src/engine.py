@@ -582,8 +582,11 @@ def main():
             steps = refreshed
             if not steps: raise RuntimeError('No steps found; plan directory disappeared')
             validate_plan(steps, state, (plan / 'PROGRESS.md').read_text())
-            progress()
             step = next((x for x in steps if x.name[:2] not in state['accepted']), None)
+            if step is not None and not a.planning and c['qualityGates']['mode'] == 'auto':
+                from quality_discovery import require_fresh_catalog
+                require_fresh_catalog(c['qualityGates'], root)
+            progress()
             if step is None: break
             n = step.name[:2]
             feedback_path = runs / f'feedback-{n}.json'
