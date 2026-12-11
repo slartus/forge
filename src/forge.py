@@ -170,14 +170,29 @@ def main(argv=None):
     if args and args[0] == 'feedback':
         parser = argparse.ArgumentParser(
             prog='forge feedback', description='Queue a code correction for the next unaccepted step')
-        parser.add_argument('id', metavar='ID')
-        parser.add_argument('message', metavar='TEXT')
+        parser.add_argument('id', metavar='ID', nargs='?',
+                            help='Task ID. Omit to use the only task or choose from a list.')
+        parser.add_argument('message', metavar='TEXT', help='Feedback text as one argument')
         feedback = parser.parse_args(args[1:])
-        base = project_root() / '.forge'
+        from interactive import can_prompt, choose_task, read_prompt, tasks
+        root = project_root()
+        base = root / '.forge'
         if base.is_symlink(): raise ValueError('Symlink workspace not allowed')
-        task = resolve_task([p for p in base.glob('*') if p.is_dir() and not p.is_symlink()
-                             and (p / 'TASK.md').is_file()], feedback.id)
-        if task is None: raise ValueError('Task not found; use forge tasks')
+        items = tasks(root)
+        if feedback.id is not None:
+            task = resolve_task(items, feedback.id)
+            if task is None: raise ValueError('Task not found; use forge tasks')
+        else:
+            if not items: raise ValueError('No tasks found in this project')
+            if len(items) > 1 and not can_prompt():
+                raise ValueError('Multiple tasks found; use forge tasks and specify an ID: forge feedback ID TEXT')
+            try:
+                task = choose_task(items, read_prompt)
+            except (EOFError, KeyboardInterrupt):
+                task = None
+            if task is None:
+                print('No task selected.')
+                return 1
         redirect = task / 'WORKSPACE_REDIRECT.json'
         if redirect.exists():
             task = Path(json.loads(redirect.read_text())['root']) / '.forge' / task.name

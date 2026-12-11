@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import engine
 import forge
+import interactive
 
 
 class LiveFeedbackTests(unittest.TestCase):
@@ -23,6 +24,32 @@ class LiveFeedbackTests(unittest.TestCase):
         forge.progress(self.task / 'PROGRESS.md', 1)
         self.runs = self.task / 'runs'
         self.statefile = self.runs / 'state.json'
+
+    def test_submit_without_id_uses_only_task(self):
+        self.runs.mkdir()
+        self.statefile.write_text('{"accepted": [], "current": null}')
+        with patch('forge.project_root', return_value=self.root):
+            with patch('interactive.read_prompt') as prompt:
+                self.assertEqual(forge.main(['feedback', 'Исправь пустой ввод']), 0)
+                prompt.assert_not_called()
+        self.assertEqual(engine.step_feedback(self.runs / 'feedback-01.json'), ['Исправь пустой ввод'])
+
+    def test_submit_without_id_prompts_for_task(self):
+        self.runs.mkdir()
+        self.statefile.write_text('{"accepted": [], "current": null}')
+        other = self.task.parent / 'other-b1c2d3e4'
+        other.mkdir()
+        (other / 'TASK.md').write_text('Another synthetic task')
+        number = str(interactive.tasks(self.root).index(self.task) + 1)
+        with patch('forge.project_root', return_value=self.root):
+            with patch('interactive.can_prompt', return_value=False):
+                with self.assertRaisesRegex(ValueError, 'specify an ID'):
+                    forge.main(['feedback', 'Ignored'])
+            with patch('interactive.can_prompt', return_value=True):
+                with patch('interactive.read_prompt', side_effect=['', number]):
+                    self.assertEqual(forge.main(['feedback', 'Cancelled']), 1)
+                    self.assertEqual(forge.main(['feedback', 'Chosen']), 0)
+        self.assertEqual(engine.step_feedback(self.runs / 'feedback-01.json'), ['Chosen'])
 
     def test_submit_with_project_lock_and_completed_task(self):
         self.runs.mkdir()

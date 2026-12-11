@@ -133,6 +133,9 @@ def choose(root, name, ask):
     if name:
         from forge import resolve_task
         return resolve_task(items,name)
+    return choose_task(items, ask)
+
+def choose_task(items, ask):
     if len(items)==1: return items[0]
     if not items: return None
     for i,p in enumerate(items,1): print(f'{i}. {p.name}')
