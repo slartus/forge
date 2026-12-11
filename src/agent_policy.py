@@ -115,7 +115,7 @@ def debug_failure(stage, result, raw, errors):
     return ValueError(f'{stage}: exit={result.returncode}, stdout={len(raw)} bytes, stderr={len(errors)} bytes (file capture)\n{safe_stderr(errors)}')
 
 
-def read_effective_config(root, launch_env=None):
+def read_effective_config(root, launch_env=None, *, allow_missing_agents=False):
     import subprocess, tempfile
     try:
         # Regular files avoid CLI/runtime truncation observed with pipe output.
@@ -137,6 +137,8 @@ def read_effective_config(root, launch_env=None):
         raise ValueError(f'Executor preflight: invalid UTF-8; stdout={size} bytes (file capture)') from None
     except json.JSONDecodeError as exc:
         raise ValueError(f'Executor preflight: invalid JSON at line {exc.lineno}, column {exc.colno}; stdout={size} bytes (file capture)') from None
+    if isinstance(effective,dict) and 'agent' not in effective and allow_missing_agents and launch_env is None:
+        effective['agent'] = {}
     if not isinstance(effective,dict) or not isinstance(effective.get('agent'),dict):
         raise ValueError('Executor preflight: effective config missing agent mapping')
     return effective
@@ -173,7 +175,7 @@ def executor_launch(root, name, cfg, approvals):
     if not name or not re.fullmatch(r'[\w.-]+',name): raise ValueError('Configure a primary executor')
     # Read effective config rather than guessing YAML merge semantics.
     with span("permissionCheck"), busy("Reading effective OpenCode configuration"):
-        effective=read_effective_config(root)
+        effective=read_effective_config(root, allow_missing_agents=name=='build')
     original=effective['agent'].get(name)
     if original is None and name=='build':
         # Built-in OpenCode agents may be absent from debug config. Verify the
@@ -185,10 +187,20 @@ def executor_launch(root, name, cfg, approvals):
             if result.returncode: raise debug_failure('Executor preflight: debug agent build (baseline)',result,raw,errors)
             try: builtin=json.loads(raw)
             except ValueError: raise ValueError('Executor preflight: cannot resolve built-in build agent') from None
-        if result.returncode or builtin.get('mode') not in ('primary','all'): raise ValueError('Executor preflight: built-in build agent unavailable')
+        if not isinstance(builtin,dict) or builtin.get('mode') not in ('primary','all'):
+            raise ValueError('Executor preflight: built-in build agent unavailable')
+        permissions = builtin.get('permission')
+        if not isinstance(permissions,list) or not permissions or any(
+            not isinstance(rule,dict)
+            or not isinstance(rule.get('permission'),str)
+            or not isinstance(rule.get('pattern'),str)
+            or rule.get('action') not in ('allow','ask','deny')
+            for rule in permissions
+        ):
+            raise ValueError('Executor preflight: invalid resolved permissions for built-in build agent')
         original={'mode':builtin['mode']}
         rules={}
-        for rule in builtin.get('permission',[]):
+        for rule in permissions:
             if rule.get('action')=='deny': rules.setdefault(rule['permission'],{})[rule['pattern']]='deny'
         # A resolved wildcard-only rule can be represented as a scalar for
         # both scalar-only tools (question, etc.) and pattern-aware tools.

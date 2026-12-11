@@ -21,10 +21,10 @@ class PreflightTests(unittest.TestCase):
             override=json.loads(kw['env'].get('OPENCODE_CONFIG_CONTENT','{}'))
             agent=override.get('agent',{}).get('build')
             if args[1:]==['debug','config']:
-                
+                value={'permission': {'bash': {'protected-command *': 'deny'}}}
                 if agent is not None:
                     self.assertEqual(agent['permission']['question'], 'deny')
-                value={'agent':override.get('agent',{})}
+                    value['agent']=override['agent']
             elif agent is None:
                 value={'mode':'primary','prompt':'resolved default prompt','permission':[{'permission':'edit','pattern':'protected/*','action':'deny'},{'permission':'question','pattern':'*','action':'deny'}]}
             else:
@@ -36,7 +36,25 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('prompt',definition)
         self.assertEqual(definition['permission']['question'],'deny')
         self.assertEqual(definition['permission']['edit']['protected/*'],'deny')
+        self.assertEqual(definition['permission']['bash']['protected-command *'],'deny')
         self.assertEqual(definition['permission']['task'],{'*':'deny'})
+
+    def test_build_rejects_missing_resolved_permissions(self):
+        def run(args, **kw):
+            payload = {} if args[2]=='config' else {'mode': 'primary'}
+            kw['stdout'].write(json.dumps(payload).encode())
+            return SimpleNamespace(returncode=0)
+        with patch('subprocess.run',side_effect=run):
+            with self.assertRaisesRegex(ValueError, 'invalid resolved permissions'):
+                executor_launch(Path('.'),'build',{},set())
+
+    def test_temporary_config_still_requires_agent_mapping(self):
+        def run(args, **kw):
+            kw['stdout'].write(b'{}')
+            return SimpleNamespace(returncode=0)
+        with patch('subprocess.run',side_effect=run):
+            with self.assertRaisesRegex(ValueError, 'missing agent mapping'):
+                read_effective_config('.', {'OPENCODE_CONFIG_CONTENT':'{}'})
 
     def test_wildcard_scalar(self):
         base={'agent':{'build':{'mode':'primary','permission':{'*':{'*':'allow'}}}}}

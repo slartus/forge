@@ -288,6 +288,7 @@ Full plan preview uses a blocking less pager (q returns), or printed text with a
 - Executor configuration preflight runs before planning/approval on normal and unattended task launches (not `--plan-only`). It is repeated at execution time; no extra model call is made by this configuration check.
 - Failed preflight reports baseline vs temporary override, exit code and filtered stderr. The task's `executor-preflight.log` contains the same filtered error; raw config is not saved. Sensitive-line filtering is best effort, review logs before sharing.
 - Built-in `build` keeps its default prompt instead of replaying the resolved prompt as configuration. Wildcard permission maps with only `*` are normalized to scalar actions; ambiguous wildcard maps fail closed. Explicit edit/bash denials are retained.
+- If the baseline `opencode debug config` omits `agent` for the built-in executor `build`, FORGE checks its resolved mode and permissions with `opencode debug agent build`. The temporary executor definition must still pass both configuration and resolved-permission checks.
 - Existing approved plans remain intact. Real edit probes and scoped planner/reviewer probes still run at their normal stages. This is not a full live readiness check of every role or model.
 
 ## v1.10.7 — versioned installation
