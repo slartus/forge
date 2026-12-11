@@ -1,8 +1,12 @@
 import fcntl
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,8 +44,11 @@ class LiveFeedbackTests(unittest.TestCase):
         other = self.task.parent / 'other-b1c2d3e4'
         other.mkdir()
         (other / 'TASK.md').write_text('Another synthetic task')
+        timestamp = datetime(2024, 1, 2, 3, 4, 5).timestamp()
+        os.utime(self.task / 'PROGRESS.md', (timestamp, timestamp))
         number = str(interactive.tasks(self.root).index(self.task) + 1)
-        with patch('forge.project_root', return_value=self.root):
+        output = io.StringIO()
+        with patch('forge.project_root', return_value=self.root), redirect_stdout(output):
             with patch('interactive.can_prompt', return_value=False):
                 with self.assertRaisesRegex(ValueError, 'specify an ID'):
                     forge.main(['feedback', 'Ignored'])
@@ -50,6 +57,8 @@ class LiveFeedbackTests(unittest.TestCase):
                     self.assertEqual(forge.main(['feedback', 'Cancelled']), 1)
                     self.assertEqual(forge.main(['feedback', 'Chosen']), 0)
         self.assertEqual(engine.step_feedback(self.runs / 'feedback-01.json'), ['Chosen'])
+        self.assertIn(f'{number}. {self.task.name} · Шаг 01 · PROGRESS.md: 2024-01-02 03:04:05', output.getvalue())
+        self.assertIn(f'{other.name} · Планирование · PROGRESS.md: —', output.getvalue())
 
     def test_submit_with_project_lock_and_completed_task(self):
         self.runs.mkdir()

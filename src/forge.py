@@ -185,7 +185,7 @@ def main(argv=None):
         parser = argparse.ArgumentParser(
             prog='forge feedback', description='Queue a code correction for the next unaccepted step')
         parser.add_argument('id', metavar='ID', nargs='?',
-                            help='Task ID. Omit to use the only task or choose from a list.')
+                            help='Task ID. Omit to use the only task or choose from a list with steps and PROGRESS.md modification times.')
         parser.add_argument('message', metavar='TEXT', help='Feedback text as one argument')
         feedback = parser.parse_args(args[1:])
         from interactive import can_prompt, choose_task, read_prompt, tasks
@@ -201,7 +201,7 @@ def main(argv=None):
             if len(items) > 1 and not can_prompt():
                 raise ValueError('Multiple tasks found; use forge tasks and specify an ID: forge feedback ID TEXT')
             try:
-                task = choose_task(items, read_prompt)
+                task = choose_task(items, read_prompt, show_progress=True)
             except (EOFError, KeyboardInterrupt):
                 task = None
             if task is None:

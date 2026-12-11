@@ -136,14 +136,24 @@ def choose(root, name, ask):
         return resolve_task(items,name)
     return choose_task(items, ask)
 
-def choose_task(items, ask):
+def choose_task(items, ask, *, show_progress=False):
     if len(items)==1: return items[0]
     if not items: return None
-    for i,p in enumerate(items,1): print(f'{i}. {p.name}')
+    for i, task in enumerate(items, 1):
+        label = f'{i}. {task.name}'
+        if show_progress:
+            label += f' · {resume_details(task, include_completed=True)}'
+        print(label)
     v=ask('Task number (empty cancels): ').strip()
     return items[int(v)-1] if v.isdigit() and 1<=int(v)<=len(items) else None
 
-def resume_details(task):
+def resume_details(task, *, include_completed=False):
+    try:
+        return _progress_details(task, include_completed)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return 'Прогресс недоступен · PROGRESS.md: —'
+
+def _progress_details(task, include_completed):
     redirect = task/'WORKSPACE_REDIRECT.json'
     if redirect.exists():
         task = Path(json.loads(redirect.read_text())['root'])/'.forge'/task.name
@@ -164,16 +174,18 @@ def resume_details(task):
             content = stream.read()
     except FileNotFoundError:
         modified, content = None, ''
+    date = modified.strftime('%Y-%m-%d %H:%M:%S') if modified else '—'
     header = re.search(r'^Текущий шаг:\s*(\d{2}|—)\.\s*Статус:\s*(\w+)', content, re.M)
     statefile = plan/'runs/state.json'
     state = json.loads(statefile.read_text()) if statefile.is_file() else {}
     current = (state.get('current') or {}).get('step')
     if not planning:
         pending = [step.name[:2] for step in steps if step.name[:2] not in state.get('accepted', [])]
-        if steps and state and not current and not pending:
-            return None
-        if not state and header and header[2] == 'COMPLETED':
-            return None
+        completed = (steps and state and not current and not pending) or (
+            not state and header and header[2] == 'COMPLETED'
+        )
+        if completed:
+            return f'Завершена · PROGRESS.md: {date}' if include_completed else None
         next_step = next(iter(pending), None)
         reported_step = header[1] if header and header[1] != '—' else None
         step = current or (next_step if state else reported_step) or next_step or '—'
@@ -181,16 +193,12 @@ def resume_details(task):
     else:
         step = current or (header[1] if header and header[1] != '—' else None)
         label = f'Планирование, шаг {step}' if step else 'Планирование'
-    date = modified.strftime('%Y-%m-%d %H:%M:%S') if modified else '—'
     return f'{label} · PROGRESS.md: {date}'
 
 def choose_unfinished(items):
     choices = []
     for task in items:
-        try:
-            details = resume_details(task)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            details = 'Прогресс недоступен · PROGRESS.md: —'
+        details = resume_details(task)
         if details is not None:
             choices.append((task, details))
     if not choices:
