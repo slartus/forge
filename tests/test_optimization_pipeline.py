@@ -63,7 +63,7 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('SKILL.md', path.read_text())
         self.assertEqual(project_rules.inventory(entries)['project']['files'], 2)
 
-    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False, misplaced=False):
+    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False, misplaced=False, review_retry=None):
         def mock(name, **kwargs):
             return self.stack.enter_context(patch(name, **kwargs))
         self.stack.enter_context(patch.dict(os.environ, {}))
@@ -124,6 +124,11 @@ class Pipeline(unittest.TestCase):
                 return 0,'sample','generation_length'
             if multi and log.parent.parent.name=='03' and role=='repair':
                 (self.plan/'FINAL_REPORT.md').write_text('Results')
+            if role == 'reviewer' and review_retry is not None and calls.count(role) == 1:
+                if review_retry:
+                    (log.parent/'report.md').write_text(review_retry)
+                log.with_suffix('.progress.json').write_text('{}')
+                return 0, 'sample', 'generation_length'
             status = 'APPROVED' if role=='reviewer' else 'DONE'
             if role=='reviewer' and revision and calls.count(role)==1:
                 status = 'CHANGES_REQUESTED'
@@ -138,6 +143,21 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(engine.main(),0)
         self.assertEqual((self.root/'code').read_text(), 'done')
         return calls
+
+    def test_reviewer_retry_without_draft(self):
+        self.assertEqual(self.cycle(review_retry=''), ['executor','repair','reviewer','reviewer'])
+        prompt = next(self.plan.glob('runs/01/reviewer-*/launch-2-prompt.md')).read_text()
+        self.assertIn('не оставила черновика', prompt)
+        self.assertIn('Не читай этот файл до первой записи', prompt)
+        self.assertNotIn('report-before-', prompt)
+
+    def test_reviewer_retry_with_draft(self):
+        self.cycle(review_retry='partial findings')
+        prompt = next(self.plan.glob('runs/01/reviewer-*/launch-2-prompt.md'))
+        draft = prompt.parent/'report-before-2.md'
+        self.assertEqual(draft.read_text(), 'partial findings')
+        self.assertIn(str(draft), prompt.read_text())
+        self.assertNotIn('не оставила черновика', prompt.read_text())
 
     def test_misplaced_artifacts_still_require_review(self):
         self.assertEqual(self.cycle(misplaced=True), ['executor', 'reviewer'])

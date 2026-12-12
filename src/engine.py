@@ -751,6 +751,13 @@ def main():
                         policy=json.loads(launch_env.get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{}).get('permission',{})
                         denies={k:([p for p,v in val.items() if v=='deny'] if isinstance(val,dict) else ['*'] if val=='deny' else []) for k,val in policy.items()}
                         message += '\nEffective explicit denials (not exhaustive): '+json.dumps({k:v for k,v in denies.items() if v},ensure_ascii=False)+'\n'
+                    if launch > 1 or progress_file:
+                        if report.is_file() and not report.is_symlink() and report.stat().st_size:
+                            draft = attempt / f'report-before-{launch}.md'
+                            message += f'\nЧерновик предыдущей попытки доступен для чтения в {draft}.'
+                        else:
+                            message += '\nПредыдущая попытка не оставила черновика в этом каталоге. Не ищи его.'
+                        message += f' Новый отчёт запиши в {report}. Не читай этот файл до первой записи.\n'
                     implementation = role == 'executor' and not a.planning and not repair_status
                     if implementation:
                         message += f'\nЗаписывай артефакты только по абсолютным путям {report} и {verdict}. Не создавай runs/ в корне проекта.\n'
@@ -925,8 +932,6 @@ def main():
                                         f'Запиши полный отчёт в {report}, затем JSON в {verdict} с исходным статусом {repair_status} и непустым summary. '
                                         'При недостатке доказательств верни BLOCKED с причиной. Не запускай сборки, не меняй код и не обходи запреты.')
                             mode = 'fresh' if resume_mode != 'repair' else mode
-                        elif report.is_file():
-                            recovery += f' Черновик предыдущего отчёта: {attempt / f"report-before-{launch+1}.md"}.'
                         resume_mode = 'repair' if repair_status else mode
                         if mode == 'fresh':
                             fresh += 1

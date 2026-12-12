@@ -418,5 +418,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 См. [аудит](docs/optimization/audit.md), [план](docs/optimization/plan.md), [архитектуру](docs/optimization/architecture.md), [методику](docs/optimization/benchmark-methodology.md), [результаты](docs/optimization/results.md) и [ограничения](docs/optimization/limitations.md).
 
+## Report drafts on retry
+Retry prompts distinguish the new output path from the previous draft. FORGE points to the archived `report-before-<launch>.md` when a nonempty regular draft exists in the attempt directory. Otherwise it tells the agent to skip looking for a draft. The agent is instructed to write the new `report.md` before reading it.
+
 ## Executor artifact paths
 If an implementation executor creates `runs/<step>/<attempt>/report.md` or `verdict.json` in the workspace root, FORGE can relocate the file into the task before validation. The path must be new for this launch and the bytes must match a completed OpenCode write in the current session and launch log. Existing destinations, symlinks, hard links and earlier runs are excluded. Normal validation, project rules, gates and independent review still apply. Resume does not automatically trust artifacts from a previously blocked process.
