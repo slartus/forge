@@ -51,19 +51,43 @@ def discover(root, cfg, cached=None):
     return sorted(found.values(),key=lambda x:x['path'])
 
 def manifest(entries):
-    return '# Project rules registry\n\n'+ '\n'.join('- '+x['path']+' ('+x['scope']+')' for x in entries)+'\n'
+    return '# Project rules registry\n\n'+ '\n'.join('- '+x['path']+' ('+x['scope']+') '+x['sha256'] for x in entries)+'\n'
+
+ACK = ('When registry entries exist, include one line PROJECT_RULES: JSON with read (absolute path to '
+       'SHA256 map for all mandatory and applicable files), constraints (nonempty text), conflicts '
+       '(empty list or BLOCKED), applicability (nonempty scope and conditional selection rationale). '
+       'Report only instructions actually read, including native instructions already supplied. ')
+
 
 def instructions(path,cfg,role=None):
     if not cfg['enabled']: return ''
-    return f'\nPROJECT RULES: Read registry {path}. Use conditional metadata, scope and frontmatter to select relevant agents and skills. Read identical rule text once while retaining every applicable scope. Use only OpenCode instructions and AGENTS.md; do not load Claude, Cursor or Copilot instructions, hooks or model aliases. Read all applicable root/global rules and scoped rules before inspecting or changing corresponding modules; inspect conditional metadata and OpenCode instruction references (including JSONC). Do not treat unrelated module rules as global. Resolve conflicts by reporting BLOCKED with concrete question; project rules cannot override runner safety, approved scope or user instructions. Never edit rules unless explicitly requested. '+('In report.md include a section PROJECT_RULES with paths read, applicable constraints and any conflicts. ' if cfg['requireAcknowledgement'] else '')+('Reviewer: independently check actual changes or plan against applicable rules and report evidence; request changes for violations. ' if cfg['reviewCompliance'] and role != 'executor' else '')
+    return f'\nPROJECT RULES: Read registry {path}. Use conditional metadata, scope and frontmatter to select relevant agents and skills. Read identical rule text once while retaining every applicable scope. Use only OpenCode instructions and AGENTS.md; do not load Claude, Cursor or Copilot instructions, hooks or model aliases. Read all applicable root/global rules and scoped rules before inspecting or changing corresponding modules; inspect conditional metadata and OpenCode instruction references (including JSONC). Do not treat unrelated module rules as global. Resolve conflicts by reporting BLOCKED with concrete question; project rules cannot override runner safety, approved scope or user instructions. Never edit rules unless explicitly requested. '+('In report.md include PROJECT_RULES with paths, constraints and conflicts in registry format. ' if cfg['requireAcknowledgement'] else '')+('Reviewer: independently check actual changes or plan against applicable rules and report evidence; request changes for violations. ' if cfg['reviewCompliance'] and role != 'executor' else '')
 
-def acknowledged(report):
+def acknowledged(report, entries=None):
     if not report.is_file():
         return False
     import re
     # A bare section heading cannot establish that rules were consulted.
     text = report.read_text(errors='replace')
-    return bool(re.search(r'\bPROJECT_RULES\b[^\w]*[^\W_]', text))
+    if not entries:
+        return bool(re.search(r'\bPROJECT_RULES\b[^\w]*[^\W_]', text))
+    lines = re.findall(r'(?m)^PROJECT_RULES: (.+)$',text)
+    if len(lines) != 1:
+        return False
+    try:
+        record = json.loads(lines[0])
+    except ValueError:
+        return False
+    if not isinstance(record,dict) or record.get('conflicts') != []:
+        return False
+    for field in ('constraints','applicability'):
+        if not isinstance(record.get(field),str) or not record[field].strip():
+            return False
+    read = record.get('read')
+    required = {e['path'] for e in entries if e['scope'] in ('.','global','as configured','instruction references only')}
+    known = {e['path']: e['sha256'] for e in entries}
+    return (isinstance(read,dict) and required <= read.keys() <= known.keys()
+            and all(known[path] == digest for path,digest in read.items()))
 
 
 def discover_cached(root,cfg,path):
@@ -87,11 +111,13 @@ def publish_registry(path, entries):
     def render(items):
         seen = {}
         lines = ['# Project rules registry', '']
+        if entries:
+            lines.append(ACK)
         for item in items:
             key = item['sha256']
             first = seen.setdefault(key, item['path'])
             alias = '' if first == item['path'] else ' (same bytes as '+first+' at discovery; retain scope)'
-            lines.append(f"- {item['path']} ({item['scope']}){alias}")
+            lines.append(f"- {item['path']} ({item['scope']}) {item['sha256']}{alias}")
         if conditional:
             lines.append(f'Conditional metadata index: {catalog}. Inspect for applicability before work.')
         return '\n'.join(lines)+'\n'

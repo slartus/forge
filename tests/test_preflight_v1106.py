@@ -28,7 +28,7 @@ class PreflightTests(unittest.TestCase):
             elif agent is None:
                 value={'mode':'primary','prompt':'resolved default prompt','permission':[{'permission':'edit','pattern':'protected/*','action':'deny'},{'permission':'question','pattern':'*','action':'deny'}]}
             else:
-                value={'permission':[{'permission':tool,'pattern':k,'action':v} for tool in ('edit','bash','task') for k,v in agent['permission'][tool].items()]}
+                value={'permission':[{'permission':tool,'pattern':k,'action':v} for tool,rules in agent['permission'].items() for k,v in (rules if isinstance(rules,dict) else {'*':rules}).items()]}
             kw['stdout'].write(json.dumps(value).encode()); return SimpleNamespace(returncode=0)
         with patch.dict(os.environ,{'OPENCODE_CONFIG_CONTENT':'{}','OPENCODE_PERMISSION':''}), patch('subprocess.run',side_effect=run):
             name,env=executor_launch(Path('.'),'build',{},set())

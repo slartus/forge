@@ -63,13 +63,17 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('SKILL.md', path.read_text())
         self.assertEqual(project_rules.inventory(entries)['project']['files'], 2)
 
-    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False, misplaced=False, review_retry=None):
+    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False, misplaced=False, review_retry=None, normal=False, repeat=False, change=False, registry=None):
         def mock(name, **kwargs):
             return self.stack.enter_context(patch(name, **kwargs))
         self.stack.enter_context(patch.dict(os.environ, {}))
         config = self.plan/'cfg'
         config.write_text(json.dumps(dict(projectRules=dict(includeGlobal=False), qualityGates=dict(
             checks=[dict(id='check', changedPaths=['code'], argv=[sys.executable,'-c','exit(1)' if fail else 'pass'])]))))
+        if registry:
+            settings = json.loads(config.read_text())
+            settings['qualityGates']['gradleDiscovery'] = registry
+            config.write_text(json.dumps(settings))
         if multi:
             (self.plan/'steps/02-step.md').write_text('# Second result')
             (self.plan/'steps/03-step.md').write_text('# Final integration verification')
@@ -93,7 +97,7 @@ class Pipeline(unittest.TestCase):
         def dispatch(args, **kw):
             return Mock(stdout='demo/model', returncode=0) if args[0]=='opencode' else original(args, **kw)
         mock('engine.subprocess.run', side_effect=dispatch)
-        calls = []
+        calls = self.launches = []
         def run(cmd, cwd, log, *args, **kw):
             role = log.parent.name.split('-')[0]
             if 'forge-artifact-repair' in cmd:
@@ -121,7 +125,8 @@ class Pipeline(unittest.TestCase):
                 if multi:
                     self.git('add','code')
                     self.git('-c','user.name=Example','-c','user.email=test@example.invalid','commit','-qm','example')
-                return 0,'sample','generation_length'
+                if not normal:
+                    return 0,'sample','generation_length'
             if multi and log.parent.parent.name=='03' and role=='repair':
                 (self.plan/'FINAL_REPORT.md').write_text('Results')
             if role == 'reviewer' and review_retry is not None and calls.count(role) == 1:
@@ -138,11 +143,28 @@ class Pipeline(unittest.TestCase):
             (log.parent/'verdict.json').write_text(json.dumps(dict(status=status, summary='INCOMPLETE: test' if status=='BLOCKED' else 'ok')))
             return 0,'sample',''
         mock('engine.run_process', side_effect=run)
-        self.assertEqual(engine.main(), 1 if fail or denial or interrupt else 0)
+        self.first_result = engine.main()
+        self.assertEqual(self.first_result, 1 if fail or denial or interrupt else 0)
         if interrupt:
             self.assertEqual(engine.main(),0)
+        if repeat:
+            self.assertEqual(engine.main(),0)
+        if change:
+            cfg = json.loads(config.read_text())
+            cfg['qualityGates']['requireFinalValidator'] = True
+            config.write_text(json.dumps(cfg))
+            try:
+                self.config_resume = engine.main()
+            except ValueError as exc:
+                if 'Quality requirements changed' not in str(exc):
+                    raise
+                self.config_resume = 'invalidated'
         self.assertEqual((self.root/'code').read_text(), 'done')
         return calls
+
+    def test_config_resume(self):
+        self.assertEqual(self.cycle(normal=True,repeat=True,change=True), ['executor','reviewer'])
+        self.assertEqual(self.config_resume,'invalidated')
 
     def test_reviewer_retry_without_draft(self):
         self.assertEqual(self.cycle(review_retry=''), ['executor','repair','reviewer','reviewer'])
@@ -349,3 +371,51 @@ class Pipeline(unittest.TestCase):
         self.assertFalse(project_rules.acknowledged(report))
         report.write_text('## PROJECT_RULES\n- AGENTS.md')
         self.assertTrue(project_rules.acknowledged(report))
+
+    def test_combined_validation_uses_final_fixer_result(self):
+        cfg = gates.validate(dict(mode='auto',checks=[
+            dict(id='step',stage='step',argv=[sys.executable,'-c','assert open("code").read()=="final"']),
+            dict(id='fix',kind='fixer',argv=[sys.executable,'-c','open("code","w").write("final")']),
+            dict(id='final',argv=[sys.executable,'-c','assert open("code").read()=="final"'])]))
+        snapshot = lambda: evidence.snapshot(self.root,self.plan/'runs')
+        before = snapshot()
+        seen = []
+        for final, phase, fixer in gates.phases(cfg,'01',[False,True]):
+            path,rows,expected,gaps,tree = gates.run_stage(
+                phase,self.root,self.plan/str(len(seen)),'01',final,before,snapshot)
+            self.assertFalse(gates.failures(rows))
+            self.assertEqual(tree,snapshot())
+            seen.extend(r['id'] for r in rows)
+        self.assertEqual(seen,['fix','step','final'])
+
+    def test_completed_resume_validates_tree_and_receipts(self):
+        self.cycle(normal=True)
+        (self.root/'code').write_text('mutated')
+        with self.assertRaisesRegex(ValueError,'Workspace changed'):
+            engine.main()
+        (self.root/'code').write_text('done')
+        path = self.plan/'runs/state.json'
+        state = json.loads(path.read_text())
+        del state['qualityEvidence'],state['qualityIndex']
+        for _ in range(2):
+            path.write_text(json.dumps(state))
+            with self.assertRaisesRegex(ValueError,'quality evidence'):
+                engine.main()
+            state.pop('qualitySeals',None)
+
+    def test_completed_resume_checks_ignored_inputs_even_after_refresh(self):
+        from quality_discovery import catalog
+        extra = self.root/'extra'
+        (self.root/'.gitignore').write_text('extra\n')
+        extra.write_text('before')
+        registry = catalog(self.root,'test - Tests',['extra'])
+        self.cycle(normal=True,registry=registry)
+        extra.write_text('after')
+        with self.assertRaisesRegex(ValueError,'Gradle catalog stale'):
+            engine.main()
+        config = self.plan/'cfg'
+        settings = json.loads(config.read_text())
+        settings['qualityGates']['gradleDiscovery'] = catalog(self.root,'test - Tests',['extra'])
+        config.write_text(json.dumps(settings))
+        with self.assertRaisesRegex(ValueError,'Quality inputs changed'):
+            engine.main()

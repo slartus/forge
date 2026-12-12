@@ -13,7 +13,7 @@ base['agent'].update(json.loads(os.environ.get('OPENCODE_CONFIG_CONTENT','{}')).
 if sys.argv[1:]==['debug','config']: print(json.dumps(base))
 elif sys.argv[1:3]==['debug','agent']:
  a=base['agent'][sys.argv[3]]
- print(json.dumps({'permission':[{'permission':t,'pattern':k,'action':v} for t in ('edit','bash','task') for k,v in a['permission'][t].items()]}))
+ print(json.dumps({'permission':[{'permission':t,'pattern':k,'action':v} for t,rules in a['permission'].items() for k,v in (rules if isinstance(rules,dict) else {'*':rules}).items()]}))
 elif sys.argv[1]=='run':
  a=base['agent'][sys.argv[sys.argv.index('--agent')+1]]
  assert a['permission']['edit']['protected/*']=='deny'

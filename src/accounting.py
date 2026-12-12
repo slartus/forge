@@ -49,6 +49,7 @@ def performance(rows, intervals):
               'userInput', 'safePause', 'retry', 'checkpoint', 'rules')
     result = {'seconds': {k: intervals[k] for k in stages if type(intervals.get(k)) in (int, float)},
               'launches': [], 'retryLaunches': 0, 'recoveryAgentSeconds': 0, 'probeCacheHits': 0}
+    eligible = hits = 0
     for row in rows:
         item = {k: row[k] for k in allowed if type(row.get(k)) in (int, float)}
         item['role'] = row.get('role') if row.get('role') in ('executor','reviewer') else 'unknown'
@@ -65,5 +66,10 @@ def performance(rows, intervals):
         if row.get('recoveryMode') in ('fresh','continue','repair','implementation'):
             result['recoveryAgentSeconds'] += item.get('durationSeconds', 0)
         result['probeCacheHits'] += int(row.get('probeCacheHit') is True)
+        if row.get('probeCacheEligible') is True:
+            eligible += 1
+            hits += int(row.get('probeCacheHit') is True)
         result['launches'].append(item)
+    result['probeCacheLookups'] = eligible
+    result['probeCacheHitRate'] = hits/eligible if eligible else None
     return result

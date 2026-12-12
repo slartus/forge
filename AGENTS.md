@@ -30,3 +30,8 @@ Update documentation and CLI help for behavior changes. Report actual test resul
 ## Performance regression checks
 - Keep the synthetic replay in tools/optimization_benchmark.py compatible with the baseline runtime. Report prompt bytes separately from model context and include the actual gate count.
 - Test missing evidence, mutated worktrees and interrupted runs when changing acceptance or recovery. Keep anonymous diagnostics on a fixed allowlist.
+
+## Verification boundaries
+- Exercise ordered permission rules with native defaults, wildcard conflicts and unknown tools. Keep synthetic probes isolated from user settings.
+- Verify combined step and final checks against the post-fixer tree. Test missing receipts and changed requirements on resume.
+- Use `tools/context_probe.py` for local request byte measurements. Report the OpenCode version and fixture. Model token counts require independent provider evidence.

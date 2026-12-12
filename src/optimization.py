@@ -136,3 +136,10 @@ def recovery_mode(metrics, session, limits, reason, lengths):
     else:
         fresh = current >= limits['hardContextTokens']
     return 'fresh' if fresh else 'continue'
+
+def extend_default_deadline(elapsed, deadline, last_write, explicit):
+    """Allow a bounded grace period only for recent successful writes."""
+    if (not explicit and deadline == 7200 and elapsed >= deadline
+            and last_write is not None and 0 <= elapsed-last_write <= 300):
+        return deadline + 900
+    return deadline

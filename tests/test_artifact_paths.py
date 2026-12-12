@@ -76,3 +76,34 @@ class ArtifactPaths(unittest.TestCase):
         self.report.symlink_to(other)
         os.link(self.verdict, self.root/'copy')
         self.assertEqual(self.recover(), [])
+
+    def test_relative_and_replay(self):
+        self.write(self.report,'proof')
+        self.log.write_text('broken\n'+self.log.read_text().replace(str(self.root)+'/', ''))
+        self.assertEqual(self.recover(),['report.md'])
+        self.assertEqual(self.recover(),[])
+
+    def test_interrupted_cleanup(self):
+        from unittest.mock import patch
+        self.write(self.report,'proof')
+        with patch.object(Path,'unlink',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.recover()
+        self.report.write_text('other')
+        self.assertEqual(self.recover(),[])
+        self.assertEqual((self.attempt/'report.md').read_text(),'proof')
+
+    def test_missing_log_and_concurrent_changes(self):
+        from unittest.mock import patch
+        self.assertEqual(self.recover(),[])
+        original = os.link
+        def race(*args, **kwargs):
+            self.report.write_text('new')
+            self.verdict.unlink(missing_ok=True)
+            return original(*args,**kwargs)
+        self.write(self.report,'proof')
+        self.write(self.verdict,'{}')
+        with patch('os.link',side_effect=race):
+            self.assertEqual(self.recover(),['report.md'])
+        self.assertEqual(self.report.read_text(),'new')
+        self.assertEqual((self.attempt/'report.md').read_text(),'proof')

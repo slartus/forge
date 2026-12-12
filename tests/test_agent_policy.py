@@ -12,7 +12,7 @@ def config_run(payload, code=0):
                     obj['permission']=json.loads(kwargs['env']['OPENCODE_PERMISSION']); data=json.dumps(obj)
             if args[0][1:3]==['debug','agent']:
                 definition=json.loads(data)['agent'][args[0][3]]
-                data=json.dumps({'permission':[{'permission':t,'pattern':k,'action':v} for t in ('edit','bash','task') for k,v in definition['permission'][t].items()]})
+                data=json.dumps({'permission':[{'permission':t,'pattern':k,'action':v} for t,rules in definition['permission'].items() for k,v in (rules if isinstance(rules,dict) else {'*':rules}).items()]})
             kwargs['stdout'].write(data.encode('utf-8'))
             return SimpleNamespace(returncode=code)
         return SimpleNamespace(returncode=0,stdout='forge-executor primary')

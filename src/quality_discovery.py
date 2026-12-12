@@ -10,22 +10,54 @@ from pathlib import Path
 SKIP={'.git','.forge','.gradle','build','node_modules','.idea','target_branch'}
 TASK=re.compile(r'^([\w.-]+(?::[\w.-]+)*)\s+-\s+.+$',re.ASCII)
 
-def fingerprint(root):
-    h=hashlib.sha256()
-    for directory, dirs, files in os.walk(root):
-        dirs[:]=sorted(d for d in dirs if d not in SKIP and not d.startswith('.'))
+def fingerprint(root, inputs=()):
+    root = Path(root).resolve()
+    h = hashlib.sha256()
+    if not isinstance(inputs, (list,tuple)):
+        raise ValueError('Expected a list of Gradle inputs')
+
+    def add(path):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Unsafe Gradle input: '+str(path))
+        h.update(path.relative_to(root).as_posix().encode()+b'\0'+hashlib.sha256(path.read_bytes()).digest())
+
+    def on_error(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root,onerror=on_error):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP and not d.startswith('.'))
         for name in sorted(files):
-            p=Path(directory)/name
-            rel=p.relative_to(root).as_posix()
-            if p.is_symlink(): continue
-            if name.endswith(('.gradle','.gradle.kts','.versions.toml')) or name in ('gradle.properties','gradle-wrapper.properties','gradlew') or (rel.startswith(('buildSrc/','build-logic/')) and name.endswith(('.kt','.java','.groovy'))):
-                h.update(rel.encode()+b'\0'+hashlib.sha256(p.read_bytes()).digest())
+            path = Path(directory)/name
+            rel = path.relative_to(root)
+            if (name.endswith(('.gradle','.gradle.kts','.versions.toml','.lockfile'))
+                    or name in ('gradle.properties','gradle-wrapper.properties','gradle-wrapper.jar','gradlew','gradlew.bat')
+                    or {'buildSrc','build-logic'}.intersection(rel.parts)
+                    or ('gradle' in rel.parts and name.endswith(('.toml','.xml')))):
+                add(path)
+    for name in inputs:
+        if not isinstance(name,str) or not name or Path(name).is_absolute() or not Path(name).parts or any(
+                part.startswith('.') or part in SKIP for part in Path(name).parts):
+            raise ValueError('Unsafe Gradle input')
+        path = root/name
+        if path.resolve() != path or not path.exists():
+            raise ValueError('Missing or linked Gradle input: '+name)
+        h.update(b'input\0'+name.encode()+b'\0')
+        if not path.is_dir():
+            add(path)
+            continue
+        for directory, dirs, files in os.walk(path,onerror=on_error):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            if any((Path(directory)/d).is_symlink() for d in dirs):
+                raise ValueError('Linked Gradle input directory')
+            for file in sorted(files):
+                add(Path(directory)/file)
     return h.hexdigest()
+
 
 def parse_tasks(text):
     return sorted({':'+m.group(1) for line in text.splitlines() if (m:=TASK.fullmatch(line.strip()))})
 
-def catalog(root, text):
+def catalog(root, text, inputs=()):
     tasks=parse_tasks(text)
     if not tasks: raise ValueError('No Gradle tasks discovered')
     modules={}
@@ -35,16 +67,16 @@ def catalog(root, text):
             path=module.replace(':','/') or '.'
             if any((root/path/f).is_file() for f in ('build.gradle','build.gradle.kts')):
                 modules.setdefault(path,{})[name]=t
-    return {'fingerprint':fingerprint(root),'tasks':tasks,'modules':modules}
+    return {'fingerprint':fingerprint(root, inputs),'inputs':list(inputs),'tasks':tasks,'modules':modules}
 
-def discover_gradle(root, task_file=None):
+def discover_gradle(root, task_file=None, inputs=()):
     if not (root/'gradlew').is_file(): raise ValueError('No Gradle wrapper in project')
-    if task_file: return catalog(root,Path(task_file).read_text())
+    if task_file: return catalog(root,Path(task_file).read_text(),inputs)
     with tempfile.TemporaryFile() as out:
         result=subprocess.run(['./gradlew','tasks','--all','--console=plain'],cwd=root,stdout=out,stderr=subprocess.STDOUT,timeout=600)
         out.seek(0); text=out.read().decode(errors='replace')
     if result.returncode: raise ValueError('Gradle discovery failed: '+text[-2000:])
-    return catalog(root,text)
+    return catalog(root,text,inputs)
 
 def changed(root, baseline='HEAD', snapshot=None):
     def git(*args):
@@ -96,7 +128,7 @@ def select(registry, paths, final=False, dependents=None):
 
 def require_fresh_catalog(cfg, root):
     registry = cfg.get('gradleDiscovery')
-    if registry and registry['fingerprint'] != fingerprint(root):
+    if registry and registry['fingerprint'] != fingerprint(root, registry.get('inputs', [])):
         raise ValueError(
             f'Gradle catalog stale in {root}. In that workspace run '
             'forge quality refresh, then forge quality configure and resume.'

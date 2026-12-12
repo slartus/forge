@@ -1,11 +1,25 @@
-## v1.1.3 — Separate tracked updates from untracked additions
+# FORGE
 
-Fix ignored directory replacing a tracked path; preserve staged entries and exclude runner paths.
+FORGE управляет выполнением задач в OpenCode. Он сохраняет утверждённый план, запускает проверки и передаёт результат отдельному ревьюеру.
 
-## v1.1.2 — Git checkpoint fix
-Исправлено создание снимка при игнорируемой директории `.forge`.
+## Быстрый старт
 
-# FORGE v1.1 — preview
+Для macOS и Linux нужны Python 3.9+, Git и OpenCode с настроенным провайдером.
+Выполните `./install.sh` и добавьте `~/.forge/bin` в PATH. В доверенном Git-репозитории запустите `forge setup`, выберите модели и проверьте разрешения. Затем выполните `forge "Описание задачи"`. Для предварительного планирования есть `--plan-only`. Команды `forge tasks`, `forge status ID` и `forge resume ID` показывают задачи и позволяют продолжить работу.
+
+## Разрешения и приёмка
+
+- Согласованный Executor сохраняет автономные edit и bash. Адресные запросы подтверждения и запреты остаются в силе. Неоднозначные пересечения правил могут остановить запуск. Проверка `forge permissions` не заменяет пробную запись перед исполнением.
+- Перед запуском FORGE повторно сверяет исходные разрешения без временной подмены агента. Конфликт разрешений ревьюера с глобальными ограничениями останавливает запуск.
+- Для завершённых задач с новыми квитанциями `resume` проверяет целостность доказательств и соответствие рабочей копии последнему принятому дереву Git. При расхождении сохраните свои изменения и начните отдельную проверку.
+- В `PROJECT_RULES.md` указан формат отчёта. Агент перечисляет прочитанные файлы и отпечатки, обосновывает применимость и описывает ограничения. Ревьюер проверяет выводы независимо.
+- Для дополнительных входов Gradle выполните `forge quality refresh --input included --input settings.extra` с существующими относительными путями своего проекта. Просмотрите результат и отдельно подтвердите каталог через `forge quality configure`. Обновление запускает конфигурацию сборки.
+- Если проверок не хватает, откройте `GAPS.json`. В `qualityGates.gapValidators` укажите для каждого пробела идентификатор обязательного валидатора соответствующей стадии. Пример приведён в [архитектуре](docs/architecture.md). Если обновился только отпечаток входов Gradle, подтвердите обновлённый каталог и продолжайте незавершённую задачу. Для завершённой задачи изменение входов, включая игнорируемые Git файлы, требует новой проверки. Изменение требований к проверкам блокирует повторное использование новых квитанций. Восстановите прежнюю конфигурацию или начните отдельный запуск с новым согласованием.
+- По умолчанию успешная запись в последние пять минут перед двухчасовым пределом даёт одну отсрочку на 15 минут. Явный тайм-аут движка и ограничение простоя сохраняются.
+
+[Устройство движка](docs/architecture.md) · [Аудит и измерения](docs/refactoring.md) · [Изменения](CHANGELOG.md)
+
+## Справка и история версий
 
 Python 3.9+, Git, OpenCode, macOS/Linux. Install: `./install.sh forge-ai` (or `./install.sh` for forge). Add `export PATH="$HOME/.forge/bin:$PATH"` to ~/.zshrc and source it. Run from a Git repository: `forge-ai "Fix build and run tests"`. Uses Git root, .forge/task-name-ID, planning and independent review, approval menu, execution and final integration step. `--file`, `--plan-only`, `--yes`, `--once`; `tasks`, `resume ID`, `status ID`, `stats ID`, `report ID`, `models ID`, `doctor ID`. Config: ~/.forge/engine/config.json or full replacement .forge/config.json. No default provider is selected; run setup to choose models. Plan changes invalidate approval. Progress is excluded from digest. Planning/review read-only behavior is prompt-based, not an OS sandbox. Do not run on untrusted repositories or concurrently with other editors/agents. No automatic replan after execution, no cross-project quota coordination, no request-level rate enforcement. Plan limited to 98 implementation steps plus final review. Planning interruption restarts planning on resume with existing draft. Real OpenCode end-to-end not tested. No automatic commits/push (agent instructions, not enforced sandbox). Test: `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 

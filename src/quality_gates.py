@@ -1,4 +1,5 @@
 """Project-neutral quality checks. Only explicitly configured argv are executed."""
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,11 @@ CHANGED_FILES = '{changedFiles}'
 def validate(cfg):
     if not isinstance(cfg, dict) or cfg.get('mode') not in ('auto', 'off') or not isinstance(cfg.get('checks'), list):
         raise ValueError('Invalid qualityGates configuration')
+    resolutions = cfg.get('gapValidators', {})
+    if not isinstance(resolutions,dict) or any(
+            not isinstance(gap,str) or not gap.strip() or not isinstance(check,str) or not check.strip()
+            for gap,check in resolutions.items()):
+        raise ValueError('Invalid gapValidators')
     registry=cfg.get('gradleDiscovery')
     if registry is not None:
         if not isinstance(registry,dict) or not isinstance(registry.get('fingerprint'),str) or not isinstance(registry.get('modules'),dict): raise ValueError('Invalid Gradle discovery catalog')
@@ -221,14 +227,114 @@ def verify_results(checks, rows, evidence):
         raise ValueError('Missing or unsuccessful required gate: '+check['id'])
 
 
-def verify_receipts(runs, state):
-    import hashlib
+def digest(cfg):
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+
+
+def requirements(cfg):
+    # Catalog input bytes affect freshness, not which checks were authorized.
+    # Preserve the input list, module selection, commands and every other setting.
+    if cfg.get('gradleDiscovery'):
+        catalog = dict(cfg['gradleDiscovery'])
+        catalog.pop('fingerprint',None)
+        cfg = dict(cfg,gradleDiscovery=catalog)
+    return digest(cfg)
+
+
+def record_acceptance(runs, state, cfg, step, tree, receipts):
+    """Validate all evidence before updating either persisted index."""
+    records = {}
+    config_hash = digest(cfg)
+    for expected, rows, path, gaps, stage_tree in receipts:
+        verify_results(expected, rows, path)
+        record = dict(step=step, config=config_hash, tree=tree, stageTree=stage_tree,
+                      path=str(path.relative_to(runs)), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        if any(row['kind']=='validator' for row in rows) and stage_tree != tree:
+            raise ValueError('Validator evidence refers to a different source tree')
+        if gaps:
+            index = path.with_name('GAPS.json')
+            if index.is_symlink() or not index.is_file() or json.loads(index.read_text()) != gaps:
+                raise ValueError('Missing or changed gap evidence')
+            record['gapHash'] = hashlib.sha256(index.read_bytes()).hexdigest()
+        records[step+'-'+path.parent.name] = record
+    index = dict(config=config_hash,requirements=requirements(cfg),tree=tree,keys=list(records))
+    # Write first. Interrupted, unaccepted steps ignore their marker on resume.
+    from engine import atomic
+    seal = digest([index,records])
+    atomic(runs/step/'quality-seal.txt',seal+'\n')
+    state.setdefault('qualityIndex', {})[step] = index
+    state.setdefault('qualitySeals', {})[step] = seal
+    if records:
+        state.setdefault('qualityEvidence', {}).update(records)
+
+
+def verify_receipts(runs, state, cfg=None):
+    records = state.get('qualityEvidence', {})
+    indexes = state.get('qualityIndex', {})
+    seals = state.get('qualitySeals',{})
+    if runs is not None:
+        for step in state['accepted']:
+            marker = runs/step/'quality-seal.txt'
+            if marker.is_symlink() or (step in seals or marker.exists()) and (
+                    not marker.is_file() or marker.read_text().strip() != seals.get(step)):
+                raise ValueError('Missing or inconsistent quality evidence for step '+step)
+    for step, seal in seals.items():
+        index = indexes.get(step)
+        subset = {k:v for k,v in records.items() if v.get('step') == step}
+        if not index or digest([index,subset]) != seal:
+            raise ValueError('Missing or inconsistent quality evidence for step '+step)
+    for key, record in records.items():
+        if 'config' in record and key not in indexes.get(record['step'],{}).get('keys',[]):
+            raise ValueError('Missing quality receipt index')
+    for step, index in indexes.items():
+        if 'requirements' in index and step not in state.get('qualitySeals',{}):
+            raise ValueError('Missing quality seal for step '+step)
+        if step not in state['accepted'] or (cfg is not None and digest(cfg) != index['config']
+                                             and requirements(cfg) != index.get('requirements')):
+            raise ValueError('Quality requirements changed after acceptance of '+step+
+                             '. Restore the approved configuration or start a fresh reviewed run.')
+        for key in index['keys']:
+            record = records.get(key, {})
+            if (record.get('step') != step or record.get('config') != index['config']
+                    or not record.get('tree') or record['tree'] != index['tree']):
+                raise ValueError('Missing or inconsistent quality receipt for step '+step)
     for receipt in state.get('qualityEvidence', {}).values():
         step = receipt['step']
         path = runs / receipt['path']
-        if (step not in state['accepted'] or path.resolve().parent.parent != (runs / step).resolve()
+        if 'gapHash' in receipt:
+            gaps = path.with_name('GAPS.json')
+            if gaps.is_symlink() or not gaps.is_file() or hashlib.sha256(gaps.read_bytes()).hexdigest() != receipt['gapHash']:
+                raise ValueError('Missing or changed accepted gap evidence')
+        if (step not in state['accepted'] or path.is_symlink() or path.resolve().parent.parent != (runs / step).resolve()
                 or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != receipt['sha256']):
             raise ValueError('Missing or changed accepted quality evidence for step '+step)
+
+
+def phases(cfg, step, stages):
+    """For combined acceptance run all authorized fixers before any validator."""
+    if len(stages) > 1 and any(c.get('kind') == 'fixer' for c in cfg['checks']):
+        for fixer in (True, False):
+            part = dict(cfg, checks=[c for c in cfg['checks'] if (c.get('kind') == 'fixer') == fixer])
+            if fixer:
+                part.update(gradleDiscovery=None, requireFinalValidator=False)
+            for final in stages:
+                if not fixer or selected_checks(part, step, final):
+                    yield final, part, fixer
+    else:
+        for final in stages:
+            yield final, cfg, False
+
+
+def gap_records(cfg, gaps, rows, final=False):
+    passed = {r['id'] for r in rows if r['required'] and r['kind']=='validator'
+              and r['status']=='PASSED' and r.get('exitCode') == 0}
+    records = []
+    for gap in gaps:
+        mapping = cfg.get('gapValidators', {})
+        stage = 'final' if final else 'step'
+        check = mapping.get(stage+':'+gap, mapping.get(gap))
+        records.append(dict(stage=stage, gap=gap, validator=check, resolved=check in passed))
+    return records
 
 
 def run_stage(cfg, root, folder, step, final, baseline, take_snapshot):
@@ -264,4 +370,10 @@ def run_stage(cfg, root, folder, step, final, baseline, take_snapshot):
     if final and cfg.get('requireFinalValidator') and not failures(rows):
         if not any(r['required'] and r['kind']=='validator' and r['status']=='PASSED' for r in rows):
             raise ValueError('No required final validator ran. Check masks, stages and catalog. See '+str(path))
-    return path, rows, expected, gaps, current
+    records = gap_records(cfg, gaps, rows, final)
+    if records:
+        index = folder/'GAPS.json'
+        index.write_text(json.dumps(records,indent=2))
+        if not failures(rows) and not all(item['resolved'] for item in records):
+            raise ValueError('Unresolved coverage. Configure gapValidators for '+str(index))
+    return path, rows, expected, records, current

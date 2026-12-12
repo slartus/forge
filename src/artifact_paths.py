@@ -2,6 +2,8 @@
 import json
 import os
 import stat
+import tempfile
+from pathlib import Path
 
 
 def candidates(root, attempt):
@@ -14,41 +16,57 @@ def candidates(root, attempt):
 
 
 def reconcile(paths, log, session):
-    if not session:
-        return []
-    missing = {str(src): src for src, dst in paths.items()
-               if not os.path.lexists(dst) and src.is_file() and src.resolve() == src}
-    if not missing:
+    if not session or not paths or log.is_symlink() or not log.is_file():
         return []
     writes = {}
-    with log.open(errors='replace') as stream:
-        for line in stream:
-            try:
-                event = json.loads(line)
-                if event['type'] != 'tool_use' or event['sessionID'] != session:
-                    continue
-                part = event['part']
-                state = part['state']
-                if part['tool'] == 'write' and state['status'] == 'completed':
+    root = next(iter(paths)).parents[3]
+    try:
+        with log.open('rb') as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                    if event['type'] != 'tool_use' or event['sessionID'] != session:
+                        continue
+                    part = event['part']
+                    state = part['state']
                     data = state['input']
-                    if data['filePath'] in missing:
-                        writes[missing[data['filePath']]] = data.get('content')
-            except (ValueError, KeyError, TypeError):
-                continue
+                    src = root / data['filePath']
+                    if src in paths and part['tool'] in ('write','edit'):
+                        writes[src] = (data.get('content') if part['tool'] == 'write'
+                                       and state['status'] == 'completed' else None)
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        return []
     restored = []
     for src, content in writes.items():
         dst = paths[src]
-        if not isinstance(content, str) or dst.parent.resolve() != dst.parent:
+        if not isinstance(content, str) or os.path.lexists(dst):
             continue
-        info = src.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or src.read_bytes() != content.encode():
-            continue
-        # Link exclusively so a concurrent writer cannot lose a canonical file.
         try:
-            os.link(src, dst, follow_symlinks=False)
-        except OSError:
+            if src.resolve() != src or dst.parent.resolve() != dst.parent:
+                continue
+            info = src.lstat()
+            data = content.encode()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or src.read_bytes() != data:
+                continue
+            # Publish immutable event bytes exclusively. A surviving misplaced
+            # file must not alias the accepted artifact after an interruption.
+            with tempfile.NamedTemporaryFile(dir=dst.parent) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                if not unchanged(src, info, data):
+                    continue
+                os.link(tmp.name, dst, follow_symlinks=False)
+            restored.append(dst.name)
+            if unchanged(src, info, data):
+                src.unlink()
+        except (OSError, UnicodeError, RuntimeError):
             continue
-        if os.path.samestat(info, src.lstat()):
-            src.unlink()
-        restored.append(dst.name)
     return restored
+
+
+def unchanged(path, info, data):
+    current = path.lstat()
+    return (os.path.samestat(info,current) and current.st_nlink == 1
+            and current.st_ctime_ns == info.st_ctime_ns and path.read_bytes() == data)

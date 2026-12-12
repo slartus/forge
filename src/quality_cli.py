@@ -45,7 +45,9 @@ def cli(root, args, ask=input):
                            help='Fixers may edit code; validators check the post-fixer result (default: validator)')
             q.add_argument('--changed-paths', nargs='*', metavar='GLOB',
                            help='Run only for matching changed paths; use {changedFiles} as a command argument to pass matching files. Pass no globs to clear.')
-        if name in ('discover','refresh','configure'): q.add_argument('--tasks-file')
+        if name in ('discover','refresh','configure'):
+            q.add_argument('--tasks-file')
+            q.add_argument('--input',action='append',help='Track a project file or included build directory (repeatable)')
         if name=='preview':
             stage = q.add_mutually_exclusive_group()
             stage.add_argument('--final', action='store_true')
@@ -81,12 +83,14 @@ def cli(root, args, ask=input):
                 preview = [dict(check, selection=resolve(check, root, paths)) for check in checks]
                 print(json.dumps({'checks': preview, 'uncovered': gaps}, indent=2))
                 return 0
-            if a.action=='configure' and not a.tasks_file and cache.exists():
+            if a.action=='configure' and not a.tasks_file and not a.input and cache.exists():
                 found=json.loads(cache.read_text())
                 from quality_discovery import fingerprint
-                if found['fingerprint']!=fingerprint(root): raise ValueError('Catalog stale; refresh first')
-            else: found=discover_gradle(root,a.tasks_file)
-            print(json.dumps({'modules':found['modules'],'taskCount':len(found['tasks'])},ensure_ascii=False,indent=2))
+                if found['fingerprint']!=fingerprint(root,found.get('inputs',[])): raise ValueError('Catalog stale; refresh first')
+            else:
+                inputs = a.input or (cfg.get('gradleDiscovery') or {}).get('inputs',[])
+                found=discover_gradle(root,a.tasks_file,inputs) if inputs else discover_gradle(root,a.tasks_file)
+            print(json.dumps({'modules':found['modules'],'inputs':found.get('inputs',[]),'taskCount':len(found['tasks'])},ensure_ascii=False,indent=2))
             if a.action!='configure':
                 cache.parent.mkdir(parents=True,exist_ok=True); atomic(cache,json.dumps(found,indent=2)); print(cache); return 0
             if a.yes or ask('Approve automatic module Gradle tests and compilation? [y/N] ').lower()=='y':

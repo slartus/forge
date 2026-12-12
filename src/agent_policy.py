@@ -89,7 +89,7 @@ def scoped_agent(root, plan, attempt, role, planning, final, cfg):
     if (root/'.opencode/agents'/ (name+'.md')).exists() or (Path.home()/'.config/opencode/agents'/ (name+'.md')).exists(): raise ValueError('Agent preflight: reserved agent file already exists')
     agents[name]=definition
     content['default_agent']=name
-    return name, {'OPENCODE_CONFIG_CONTENT':json.dumps(content)}
+    return name, LaunchEnvironment(OPENCODE_CONFIG_CONTENT=json.dumps(content))
 
 def executor_preflight(root,name):
     if not name: raise ValueError('Agent preflight: configure an approved primary executor explicitly')
@@ -150,12 +150,21 @@ def verify_registered(root, name, env, definition):
     # debug config is structured; agent list is human-oriented and may contain
     # ANSI formatting, punctuation or a truncated permission dump.
     effective=read_effective_config(root, env)
+    check_global_policy(env,effective)
     actual=effective['agent'].get(name)
     if not isinstance(actual,dict):
         raise ValueError(f'Agent preflight: {name} absent from effective config with temporary environment')
     for key in ('mode','prompt','permission'):
-        if actual.get(key) != definition.get(key):
+        if json.dumps(actual.get(key)) != json.dumps(definition.get(key)):
             raise ValueError(f'Agent preflight: {name} effective {key} differs from requested definition')
+    resolved = resolved_agent(root, name, env)
+    if definition['permission'].get('*') == 'deny':
+        verify_scoped_limits(definition['permission'], effective)
+    verify_order(definition['permission'], resolved['permission'], effective.get('permission', {}))
+    return actual
+
+
+def resolved_agent(root, name, env):
     import subprocess, tempfile
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         result=subprocess.run(['opencode','debug','agent',name],cwd=root,env={**os.environ,'OPENCODE_DISABLE_CLAUDE_CODE':'true',**env},stdout=out,stderr=err,stdin=subprocess.DEVNULL,timeout=120)
@@ -163,12 +172,265 @@ def verify_registered(root, name, env, definition):
         if result.returncode: raise debug_failure(f'Agent preflight: debug agent {name}',result,raw,errors)
         try: resolved=json.loads(raw)
         except ValueError: raise ValueError('Agent preflight: invalid debug agent output') from None
-    if result.returncode or not isinstance(resolved.get('permission'),list): raise ValueError('Agent preflight: missing resolved permissions')
-    for tool in ('edit','bash','task'):
-        expected=definition['permission'][tool]
-        actual_rules=[(r['pattern'],r['action']) for r in resolved['permission'] if r.get('permission')==tool]
-        if actual_rules[-len(expected):]!=list(expected.items()): raise ValueError(f'Agent preflight: resolved {tool} rules differ from requested ordered rules')
-    return actual
+    if not isinstance(resolved,dict) or not isinstance(resolved.get('permission'),list): raise ValueError('Agent preflight: missing resolved permissions')
+    return resolved
+
+
+def compact_notice(message, prompt, notice):
+    # Only a complete, identical agent instruction qualifies. A quoted
+    # substring in arbitrary project text is insufficient.
+    if prompt == notice and message.startswith(notice+'\n\n'):
+        return message[len(notice)+2:]
+    return message
+
+
+def patterns(value):
+    if isinstance(value, str):
+        value = {'*': value}
+    if not isinstance(value, dict) or any(
+            not isinstance(k, str) or not k or v not in ('ask', 'allow', 'deny')
+            for k, v in value.items()):
+        raise ValueError('Unsupported permission rule')
+    return value
+
+
+def overlaps(left, right):
+    """Conservative intersection for OpenCode * and ? globs, including MCP names."""
+    if left == right or '*' in (left,right):
+        return True
+    # OpenCode can match trailing " *" against the command without arguments.
+    left, right = (v[:-2]+'*' if v.endswith(' *') else v for v in (left,right))
+    pending = [(0,0)]
+    visited = set()
+    while pending:
+        i,j = pending.pop()
+        if (i,j) in visited:
+            continue
+        visited.add((i,j))
+        if len(visited) > 10000:
+            return True
+        if i == len(left) and j == len(right):
+            return True
+        a,b = left[i:i+1], right[j:j+1]
+        if a == '*':
+            pending.append((i+1,j))
+        if b == '*':
+            pending.append((i,j+1))
+        if a and b and (a == b or a in '*?' or b in '*?'):
+            pending.append((i+(a!='*'),j+(b!='*')))
+    return False
+
+
+def verify_scoped_limits(policy, effective):
+    """Never let an artifact role override inherited denials or prompts."""
+    base = effective.get('permission',{})
+    if isinstance(base,str):
+        base = {'*':base}
+    for category,value in [*base.items(), *disabled_tools(effective).items()]:
+        if ' ' in category and value == 'deny':
+            category,value = 'bash',{category:'deny'}
+        for pattern,action in patterns(value).items():
+            if action == 'allow':
+                continue
+            for tool,rules in policy.items():
+                if not overlaps(category,tool):
+                    continue
+                grants = list(patterns(rules).items())
+                for i,(grant,mode) in enumerate(grants):
+                    if mode == 'deny' or mode == action or not overlaps(pattern,grant):
+                        continue
+                    if any(p in (pattern,'*') and v == 'deny' for p,v in grants[i+1:]):
+                        continue
+                    raise ValueError('Scoped role conflicts with inherited '+tool+' restriction')
+
+
+def verify_order(policy, resolved, global_rules=None):
+    # OpenCode uses the last matching rule, including category wildcards.
+    expected = [(tool, pattern, action) for tool, rules in policy.items()
+                for pattern, action in patterns(rules).items()]
+    try:
+        actual = [(r['permission'], r['pattern'], r['action']) for r in resolved]
+    except (KeyError, TypeError):
+        raise ValueError('Invalid resolved permission') from None
+    if any(not isinstance(t, str) or not isinstance(p, str) or a not in ('allow','deny','ask')
+           for t,p,a in actual):
+        raise ValueError('Invalid resolved permission')
+    # Native defaults precede the override. Some versions append a tool-output
+    # exception. Never accept that exception over an explicit restriction.
+    for i in range(len(actual)-len(expected), -1, -1):
+        if actual[i:i+len(expected)] == expected:
+            # Global-only rules must still be present, including future tools.
+            # Autonomous categories are already checked in the ordered block.
+            base = global_rules or {}
+            if isinstance(base,str):
+                base = {'*':base}
+            for category, rules in base.items():
+                if category in ('edit','bash','task') or ' ' in category:
+                    continue
+                for pattern, action in patterns(rules).items():
+                    if action == 'allow':
+                        continue
+                    if (category, pattern, action) not in actual[:i+len(expected)]:
+                        raise ValueError('Missing resolved global restriction: '+category)
+            for t,p,a in actual[i+len(expected):]:
+                if a == 'deny':
+                    continue
+                # OpenCode re-appends its native tool-output directory to
+                # every role. Accept only the exact existing native exception
+                # when the user has not restricted external access.
+                data = Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))
+                native = str(data/'opencode/tool-output'/'*')
+                if (t == 'external_directory' and p == native and a == 'allow'
+                        and (t,p,a) in actual[:i] and isinstance(base,dict)
+                        and not any(fnmatch.fnmatchcase(t,k) and v != 'allow'
+                                    for k,v in base.items())
+                        and ('external_directory' not in policy or (policy.get('*') == 'deny'
+                             and policy['external_directory'] == 'deny'))):
+                    continue
+                raise ValueError('Unexpected trailing permission override')
+            return
+    raise ValueError('Resolved permission order differs from requested policy')
+
+
+def disabled_tools(*layers):
+    """Treat legacy OpenCode tool switches as denials too."""
+    disabled = {}
+    for layer in layers:
+        switches = layer.get('tools', {})
+        if not isinstance(switches,dict):
+            raise ValueError('Unsupported tools configuration')
+        for tool, enabled in switches.items():
+            if not isinstance(tool,str) or not tool or type(enabled) is not bool:
+                raise ValueError('Unsupported tool switch')
+            if not enabled:
+                disabled['edit' if tool in ('write','patch','apply_patch') else tool] = 'deny'
+    return disabled
+
+
+def executor_policy(global_rules, local, cfg):
+    layers = [({'*': layer} if isinstance(layer,str) else layer) for layer in (global_rules, local)]
+    if not all(isinstance(layer, dict) for layer in layers):
+        raise ValueError('Unsupported permission format')
+    g, l = layers
+    policy = {}
+    legacy = {}
+    for layer in layers:
+        for tool, value in layer.items():
+            rules = patterns(value)
+            if not isinstance(tool,str) or not tool:
+                raise ValueError('Invalid permission category')
+            if ' ' in tool and value == 'deny':
+                legacy[tool] = 'deny'
+                continue
+            if tool == '*' and set(rules) != {'*'}:
+                raise ValueError('Unsupported wildcard permission mapping')
+            if tool != '*' and any(c in tool for c in '*?'):
+                if any(overlaps(k,tool) for k in ('edit','bash','task')):
+                    raise ValueError('Ambiguous permission category')
+    # Inherit native defaults and global categories without replaying allow.
+    # A local wildcard would also supersede global and native restrictions.
+    if '*' in l:
+        if list(l)[0] != '*' and any(v != 'allow' for x in l.values() for v in patterns(x).values()):
+            raise ValueError('Ambiguous local wildcard order')
+        action = patterns(l['*'])['*']
+        if any(v == 'deny' and action != 'deny' or v == 'ask' and action == 'allow'
+               for x in g.values() for v in patterns(x).values()):
+            raise ValueError('Local wildcard conflicts with global restrictions')
+        policy['*'] = action
+    for tool,value in l.items():
+        if tool in ('*','edit','bash','task') or tool in legacy:
+            continue
+        rules = patterns(value)
+        for key, base in g.items():
+            if overlaps(tool,key):
+                if any(v == 'deny' for v in patterns(base).values()) and set(rules.values()) != {'deny'}:
+                    raise ValueError('Conflicting global denial for '+tool)
+                if 'ask' in patterns(base).values() and 'allow' in rules.values():
+                    raise ValueError('Conflicting global ask for '+tool)
+        policy[tool] = value
+    # Spot conflicting local aliases and late broad grants (including MCP).
+    for layer in (g,l):
+        restricted_tools = []
+        for tool, value in layer.items():
+            if tool in ('edit','bash','task') or tool in legacy:
+                continue
+            for action in patterns(value).values():
+                for previous, old in restricted_tools:
+                    if not overlaps(tool,previous):
+                        continue
+                    if old == 'deny' and action != 'deny' or old == 'ask' and action == 'allow':
+                        raise ValueError('Conflicting ordered permission for '+tool)
+                if action != 'allow':
+                    restricted_tools.append((tool,action))
+    for tool in ('edit','bash'):
+        rules = {'*':'allow'}
+        restricted = {}
+        for layer in layers:
+            for key, value in layer.items():
+                if key not in ('*',tool):
+                    continue
+                for pat,action in patterns(value).items():
+                    if action == 'deny' or (action == 'ask' and pat != '*'):
+                        if restricted.get(pat) != 'deny':
+                            restricted[pat] = action
+                    else:
+                        rules[pat] = 'allow'
+        if tool == 'bash':
+            restricted.update(legacy)
+            for pat in cfg.get('executorBashAllow',[]):
+                if not isinstance(pat,str) or not pat.strip() or pat.strip()=='*':
+                    raise ValueError('Invalid executorBashAllow pattern')
+                rules[pat] = 'allow'
+        if restricted.get('*') == 'deny':
+            if tool == 'edit':
+                raise ValueError('Executor preflight: broad edit denial remains in force')
+            rules = {'*':'deny'}
+        else:
+            for action in ('ask','deny'):
+                for pat, value in restricted.items():
+                    if value == action:
+                        for form in ('NFC','NFD'):
+                            normalized = unicodedata.normalize(form,pat)
+                            rules.pop(normalized,None)
+                            rules[normalized] = action
+        policy[tool] = rules
+    policy['task'] = {k:'deny' for k in ('*', *patterns(l.get('task',{})))}
+    return policy
+
+
+class LaunchEnvironment(dict):
+    source = None
+    builtin_permissions = None
+
+
+def check_source(root, env):
+    """Read the original role without the overlay that could mask a revocation."""
+    if not isinstance(env,LaunchEnvironment):
+        return
+    if os.environ.get('OPENCODE_PERMISSION'):
+        raise ValueError('Unexpected OPENCODE_PERMISSION before launch')
+    if env.source is None:
+        return
+    name, previous = env.source
+    current = read_effective_config(root,allow_missing_agents=name=='build')
+    check_global_policy(env,current)
+    if json.dumps(current['agent'].get(name)) != previous:
+        raise ValueError('Original executor changed. Resume to repeat preflight.')
+    if env.builtin_permissions is not None:
+        native = resolved_agent(root,name,{})
+        if native.get('permission') != env.builtin_permissions:
+            raise ValueError('Built-in permissions changed. Resume to repeat preflight.')
+
+
+def revalidate_launch(root, name, env):
+    if isinstance(env,LaunchEnvironment):
+        check_source(root,env)
+        verify_registered(root,name,env,json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent'][name])
+
+
+class ExecutorEnvironment(LaunchEnvironment):
+    # Process-local metadata, never exported to OpenCode.
+    global_policy = None
 
 
 def executor_launch(root, name, cfg, approvals, inventory=None):
@@ -229,47 +491,12 @@ def executor_launch(root, name, cfg, approvals, inventory=None):
     print(f'[PERMISSIONS] Effective agent {name}: mode={mode}, custom prompt={bool(original.get("prompt"))}',flush=True)
     import copy
     definition=copy.deepcopy(original)
-    global_policy=effective.get('permission',{})
-    local=definition.get('permission',{})
-    def mapping(value):
-        if isinstance(value,str): return {'*':value}
-        if isinstance(value,dict): return value
-        raise ValueError('Unsupported permission format')
-    g,l=mapping(global_policy),mapping(local)
-    policy={'*':'allow',**copy.deepcopy(l)}
-    if isinstance(policy['*'],dict):
-        if set(policy['*']) != {'*'}: raise ValueError('Executor preflight: unsupported wildcard permission mapping')
-        policy['*']=policy['*']['*']
-    # Correctly scoped global bash denials remain effective; also retain legacy
-    # command-shaped global keys as bash denials.
-    legacy_bash={k:'deny' for k,v in g.items() if ' ' in k and v=='deny'}
-    for tool in ('edit','bash'):
-        rules={}
-        for source in (g,l):
-            for k in ('*',tool):
-                if k in source: rules.update(mapping(source[k]))
-        # Never turn an explicit denial from either layer into an allowance.
-        denials={}
-        for source in (g,l):
-            for k in ('*',tool):
-                if k in source:
-                    denials.update({p:'deny' for p,v in mapping(source[k]).items() if v=='deny'})
-        for pattern,value in list(rules.items()):
-            if value not in ('ask','allow','deny'): raise ValueError('Unsupported permission action')
-            if value=='ask' and pattern not in denials:
-                rules[pattern]='allow'
-        if tool=='bash' and '*' not in denials:
-            for pattern in cfg.get('executorBashAllow',[]):
-                if not isinstance(pattern,str) or not pattern.strip() or pattern.strip()=='*': raise ValueError('Invalid executorBashAllow pattern')
-                rules[pattern]='allow'
-        if tool=='bash': denials.update(legacy_bash)
-        for pattern in denials:
-            rules.pop(pattern,None)
-            for form in ('NFC','NFD'): rules[unicodedata.normalize(form,pattern)]='deny'
-        rules.setdefault('*','allow')
-        policy[tool]={'*':rules['*'],**{k:v for k,v in rules.items() if k!='*'}}
-    if policy['edit'].get('*')=='deny': raise ValueError('Executor preflight: broad edit denial remains in force')
-    policy['task']={'*':'deny', **{k:'deny' for k in mapping(l.get('task',{})) if k!='*'}}
+    local = definition.get('permission',{})
+    disabled = disabled_tools(effective,definition)
+    if disabled:
+        local = {'*':local} if isinstance(local,str) else dict(local)
+        local.update(disabled)
+    policy = executor_policy(effective.get('permission',{}), local, cfg)
     definition['permission']=policy; definition['mode']=mode
     # Verify required artifact paths against the effective ordered edit rules at launch.
 
@@ -279,7 +506,12 @@ def executor_launch(root, name, cfg, approvals, inventory=None):
     agents[name]=definition
     content['default_agent']=name
     if os.environ.get('OPENCODE_PERMISSION'): raise ValueError('Executor preflight: existing OPENCODE_PERMISSION override; refusing to replace it')
-    env={'OPENCODE_CONFIG_CONTENT':json.dumps(content)}
+    env = ExecutorEnvironment(OPENCODE_CONFIG_CONTENT=json.dumps(content))
+    env.source = (name,json.dumps(effective['agent'].get(name)))
+    if effective['agent'].get(name) is None:
+        env.builtin_permissions = permissions
+    env.global_policy = json.dumps(effective.get('permission',{}))
+    env.tool_switches = effective.get('tools',{})
     verify_registered(root, name, env, definition)
     print('[PERMISSIONS] Autonomous executor: edit and bash allowed except explicit denials',flush=True)
     return name, env
@@ -388,9 +620,11 @@ def repair_environment(root, name, env, paths):
     """Narrow the existing role to previously authorized artifacts."""
     check_artifact_permissions(root, env, name, paths)
     content = json.loads(env['OPENCODE_CONFIG_CONTENT'])
+    source_name = name
     definition = content['agent'].pop(name)
     name = 'forge-artifact-repair'
     effective = read_effective_config(root, env)
+    check_global_policy(env,effective)
     if name in content['agent'] or name in effective['agent']:
         raise ValueError('Reserved repair agent already defined')
     content['agent'][name] = definition
@@ -405,7 +639,16 @@ def repair_environment(root, name, env, paths):
             rules[unicodedata.normalize(form, relative)] = 'allow'
     original = definition['permission']
     policy = {'*': 'deny'}
-    read = original.get('read', original.get('*', 'deny'))
+    read = original.get('read', original.get('*'))
+    if read is None:
+        # Inheriting native defaults does not mean unrestricted file access.
+        read = {'*':'deny'}
+        for rule in resolved_agent(root, source_name, env)['permission']:
+            if rule['permission'] in ('*','read'):
+                pattern = rule['pattern']
+                read.pop(pattern, None)
+                read[pattern] = rule['action']
+
     global_rules = effective.get('permission', {})
     # Do not let a temporary role override a global read denial.
     if isinstance(global_rules, str):
@@ -414,11 +657,11 @@ def repair_environment(root, name, env, paths):
         rule = global_rules.get(key, {})
         if isinstance(rule, str):
             rule = {'*':rule}
-        if rule.get('*') == 'deny':
+        if rule.get('*') in ('deny','ask'):
             read = 'deny'
             break
         for pattern, action in rule.items():
-            if action == 'deny':
+            if action in ('deny','ask'):
                 if isinstance(read, str):
                     read = {'*':read}
                 read.pop(pattern, None)
@@ -426,30 +669,47 @@ def repair_environment(root, name, env, paths):
     policy['read'] = read
     policy.update(edit=rules, bash={'*':'deny'}, task={'*':'deny'}, external_directory='deny')
     definition['permission'] = policy
-    narrowed = {**env, 'OPENCODE_CONFIG_CONTENT': json.dumps(content)}
+    import copy
+    narrowed = copy.copy(env)
+    narrowed['OPENCODE_CONFIG_CONTENT'] = json.dumps(content)
     # probe() verifies both debug outputs immediately before the real smoke test.
     return name, narrowed
+
+
+def check_global_policy(env,effective):
+    original = getattr(env,'global_policy',None)
+    if original is not None and (json.dumps(effective.get('permission',{})) != original
+                                 or effective.get('tools',{}) != getattr(env,'tool_switches',{})):
+        raise ValueError('Global permissions changed during preflight')
 
 
 def executor_probe_key(root, name, env, model, attempt=None):
     """Process-local only. Keep ordered permission maps and never persist config."""
     import hashlib, shutil
+    check_source(root,env)
     binary = shutil.which('opencode')
     if not binary:
         return None
-    effective = read_effective_config(root, env)
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    # Retain both fresh observations. The version query is independent of
+    # the configured role and can overlap the more expensive debug command.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(subprocess.check_output, [binary,'--version'], cwd=root,
+                             stderr=subprocess.DEVNULL, timeout=10)
+        effective = read_effective_config(root, env)
+        try:
+            version = future.result().strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    check_global_policy(env,effective)
     expected = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent'][name]
     actual = effective['agent'][name]
     for key in ('mode', 'prompt', 'permission'):
-        if actual.get(key) != expected.get(key):
+        if json.dumps(actual.get(key)) != json.dumps(expected.get(key)):
             raise ValueError('Executor configuration changed before probe')
     folders = [str(p.resolve()) for p in (root/'build', root/'.gradle', root/'generated')
                if p.is_dir() and not p.is_symlink()]
-    import subprocess
-    try:
-        version = subprocess.check_output([binary, '--version'], cwd=root, stderr=subprocess.DEVNULL, timeout=10).strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
     if not version:
         return None
     files = {}

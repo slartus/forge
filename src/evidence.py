@@ -21,8 +21,11 @@ def workload(step, folder):
             metrics.append(json.loads(path.read_text()))
         except (ValueError, OSError):
             continue
-    return dict(stepBytes=len(text.encode()), listedItems=len(re.findall(r'(?m)^\s*(?:[-*]|\d+\.) ', text)),
-                referencedPaths=len(files), components=len({p.split('/')[0] for p in files}),
+    components = len({p.split('/')[0] for p in files})
+    items = len(re.findall(r'(?m)^\s*(?:[-*]|\d+\.) ',text))
+    large = components >= 4 or items >= 12 or len(text.encode()) >= 8192
+    return dict(large=large, stepBytes=len(text.encode()), listedItems=items,
+                referencedPaths=len(files), components=components,
                 priorAttempts=len(metrics), priorPeak=max([m.get('peakInputEstimate') or 0 for m in metrics]+[0]))
 
 
