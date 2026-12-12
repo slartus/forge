@@ -23,7 +23,7 @@
     "min_gap": 0,
     "idle_timeout": 600
   },
-  "stepDelaySeconds": 30,
+  "stepDelaySeconds": 0,
   "notifications": {
     "enabled": true,
     "macosNotification": true,

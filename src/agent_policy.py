@@ -377,3 +377,52 @@ def check_artifact_permissions(root, env, name, paths):
         for form in ('NFC','NFD'):
             matches=[action for pattern,action in rules.items() if fnmatch.fnmatchcase(unicodedata.normalize(form,rel),pattern)]
             if not matches or matches[-1]!='allow': raise ValueError('Required artifact edit not allowed: '+Path(path).name)
+
+
+def repair_environment(root, name, env, paths):
+    """Narrow the existing role to writing two previously authorized files."""
+    check_artifact_permissions(root, env, name, paths)
+    content = json.loads(env['OPENCODE_CONFIG_CONTENT'])
+    definition = content['agent'].pop(name)
+    name = 'forge-artifact-repair'
+    if name in content['agent'] or name in read_effective_config(root, env)['agent']:
+        raise ValueError('Reserved repair agent already defined')
+    content['agent'][name] = definition
+    content['default_agent'] = name
+    definition['prompt'] = 'Repair only the two specified artifacts using existing evidence. Never implement, delegate or run commands. Return BLOCKED if evidence is insufficient.'
+    rules = {'*': 'deny'}
+    for path in paths:
+        relative = path.resolve().relative_to(root.resolve()).as_posix()
+        if path.is_symlink() or any(c in relative for c in '*?[]'):
+            raise ValueError('Unsafe repair artifact path')
+        for form in ('NFC', 'NFD'):
+            rules[unicodedata.normalize(form, relative)] = 'allow'
+    original = definition['permission']
+    policy = {'*': 'deny'}
+    policy['read'] = original.get('read', original.get('*', 'deny'))
+    policy.update(edit=rules, bash={'*':'deny'}, task={'*':'deny'}, external_directory='deny')
+    definition['permission'] = policy
+    narrowed = {**env, 'OPENCODE_CONFIG_CONTENT': json.dumps(content)}
+    verify_registered(root, name, narrowed, definition)
+    return name, narrowed
+
+
+def executor_probe_key(root, name, env, model):
+    """Process-local only. Keep ordered permission maps and never persist config."""
+    import hashlib, shutil
+    binary = shutil.which('opencode')
+    if not binary:
+        return None
+    effective = read_effective_config(root, env)
+    expected = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent'][name]
+    actual = effective['agent'][name]
+    for key in ('mode', 'prompt', 'permission'):
+        if actual.get(key) != expected.get(key):
+            raise ValueError('Executor configuration changed before probe')
+    folders = [str(p.resolve()) for p in (root/'build', root/'.gradle', root/'generated')
+               if p.is_dir() and not p.is_symlink()]
+    stat = os.stat(binary)
+    signature = [str(root.resolve()), name, model, binary, stat.st_dev, stat.st_ino,
+                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, folders,
+                 dict(os.environ), env, effective]
+    return hashlib.sha256(json.dumps(signature).encode()).digest()

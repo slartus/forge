@@ -19,11 +19,11 @@ def budget(config, model):
     return result
 
 def summarize(rows):
-    groups=defaultdict(lambda: {'launches':0,'agentSeconds':0,'tokens':{},'toolEvents':0,'compactions':0,'missingTokenMetrics':0})
+    groups=defaultdict(lambda: {'launches':0,'agentSeconds':0,'tokens':{},'toolEvents':0,'compactions':0,'iterations':0,'repeatedReads':0,'missingTokenMetrics':0})
     for r in rows:
         for key in ('total', 'role:'+r.get('roleLabel',r.get('role','unknown')), 'step:'+r.get('scope','execution')+'/'+str(r.get('step','?'))):
             g=groups[key]; g['launches']+=1
-            for k in ('agentSeconds','toolEvents','compactions'): g[k]+=r.get('durationSeconds' if k=='agentSeconds' else k,0) or 0
+            for k in ('agentSeconds','toolEvents','compactions','iterations','repeatedReads'): g[k]+=r.get('durationSeconds' if k=='agentSeconds' else k,0) or 0
             if r.get('tokens') is None: g['missingTokenMetrics']+=1
             for k,v in (r.get('tokens') or {}).items(): g['tokens'][k]=g['tokens'].get(k,0)+v
     return dict(groups)
@@ -43,3 +43,68 @@ def revision_diff(old,new):
         x=a[k].read_text().splitlines(True) if k in a else []; y=b[k].read_text().splitlines(True) if k in b else []
         if x!=y: chunks.extend(difflib.unified_diff(x,y,fromfile='old/'+k,tofile='new/'+k))
     return ''.join(chunks)
+
+
+class LaunchSpacing:
+    """Minimum interval between starts, including probes and retries."""
+    def __init__(self):
+        self.last = None
+
+    def before(self, gap, wait):
+        now = time.monotonic()
+        remaining = 0 if self.last is None else gap - (now - self.last)
+        if remaining > 0:
+            wait(remaining, 'Rate limit spacing')
+        self.last = time.monotonic()
+        return self.last - now
+
+
+class Progress:
+    """Small, bounded index of observed events. Never treat it as proof of success."""
+    def __init__(self):
+        self.steps = self.reads = self.repeated = 0
+        self.seen = set()
+        self.changed = []
+        self.recent = []
+
+    def feed(self, event):
+        if event.get('type') == 'step_finish':
+            self.steps += 1
+            return self.steps % 40 == 0
+        if event.get('type') != 'tool_use':
+            return False
+        part = event.get('part') or {}
+        state = part.get('state') or {}
+        args = state.get('input') or {}
+        if not isinstance(args, dict):
+            return False
+        tool = part.get('tool')
+        path = str(args.get('filePath') or '')[:384]
+        status = state.get('status')
+        if tool == 'read' and path and status == 'completed':
+            key = (path, str(args.get('offset')), str(args.get('limit')))
+            self.reads += 1
+            self.repeated += int(key in self.seen)
+            self.seen.add(key)
+        if tool in ('edit', 'write', 'apply_patch') and status == 'completed':
+            if path:
+                self.changed = ([p for p in self.changed if p != path] + [path])[-24:]
+            self.seen = {k for k in self.seen if path and k[0] != path}
+        if tool in ('bash', 'compress', 'apply_patch') or status == 'error':
+            self.recent = (self.recent + [(tool, status, self.steps)])[-8:]
+        return tool == 'compress'
+
+    def snapshot(self):
+        return dict(iterations=self.steps, reads=self.reads, repeatedReads=self.repeated,
+                    recentWrites=self.changed, recentTools=self.recent)
+
+
+def recovery_mode(metrics, session, limits, reason, lengths):
+    current = metrics.get('lastInputEstimate') or metrics.get('peakInputEstimate') or 0
+    if not session or reason == 'optional_artifact_recovery':
+        return 'fresh'
+    if reason == 'generation_length':
+        fresh = lengths > limits['lengthRetries'] or current >= limits['softContextTokens']
+    else:
+        fresh = current >= limits['hardContextTokens']
+    return 'fresh' if fresh else 'continue'

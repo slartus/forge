@@ -25,11 +25,11 @@ from email.utils import parsedate_to_datetime
 import quality_gates
 from version_manager import VERSION
 from orchestration import select_agent, activity
-from optimization import role_context, budget, summarize, rule_snapshot, revision_diff
+from optimization import LaunchSpacing, Progress, recovery_mode, role_context, budget, summarize, rule_snapshot, revision_diff
 from accounting import span, timing, task_root, comparison
 from project_rules import DEFAULT_RULES, discover_cached as discover_rules, manifest as rules_manifest, instructions as rules_instructions, acknowledged
 
-DEFAULTS = {'timezone': 'UTC', 'days': [], 'from': '00:00', 'to': '23:59', 'exceptions': {}, 'quotaGroup': 'default', 'rpm': None, 'tpm': None, 'reservePercent': 0, 'quotaPolicy': 'WAIT', 'quotaWaitSeconds': 60, 'maxQuotaWaitSeconds': 86400, 'restricted': {'retries': 12, 'retry_delay': 65, 'min_gap': 20, 'idle_timeout': 1200}, 'unrestricted': {'retries': 8, 'retry_delay': 10, 'min_gap': 0, 'idle_timeout': 600}, 'stepDelaySeconds': 30}
+DEFAULTS = {'timezone': 'UTC', 'days': [], 'from': '00:00', 'to': '23:59', 'exceptions': {}, 'quotaGroup': 'default', 'rpm': None, 'tpm': None, 'reservePercent': 0, 'quotaPolicy': 'WAIT', 'quotaWaitSeconds': 60, 'maxQuotaWaitSeconds': 86400, 'restricted': {'retries': 12, 'retry_delay': 65, 'min_gap': 20, 'idle_timeout': 1200}, 'unrestricted': {'retries': 8, 'retry_delay': 10, 'min_gap': 0, 'idle_timeout': 600}, 'stepDelaySeconds': 0}
 
 DEFAULTS["projectRules"] = DEFAULT_RULES
 DEFAULTS["qualityGates"] = quality_gates.DEFAULT
@@ -184,28 +184,22 @@ def candidates(c, role, override, available, avoid=None):
     return models
 
 def read_metrics(log):
-    totals = dict(input=0, output=0, reasoning=0, cacheRead=0, cacheWrite=0)
-    count = peak = tools = compactions = 0
-    from visibility import ToolOutcomes
+    from visibility import Metrics, ToolOutcomes
+    usage = Metrics()
+    tools = 0
     outcomes = ToolOutcomes()
     for line in log.read_text(errors='replace').splitlines():
         try: e = json.loads(line)
         except ValueError: continue
         if not isinstance(e, dict): continue
-        if e.get('type')=='tool_use':
-            tools+=1
+        usage.feed(e)
+        if e.get('type') == 'tool_use':
+            tools += 1
             outcomes.feed(e)
-            if (e.get('part') or {}).get('tool')=='compress' and ((e.get('part') or {}).get('state') or {}).get('status')=='completed': compactions+=1
-        if e.get('type') != 'step_finish': continue
-        part = e.get('part') or {}; t = part.get('tokens') or {}
-        if not isinstance(t, dict) or not t: continue
-        cache = t.get('cache') or {}
-        values = dict(input=t.get('input'), output=t.get('output'), reasoning=t.get('reasoning'), cacheRead=cache.get('read'), cacheWrite=cache.get('write'))
-        values = {k:v if isinstance(v,(int,float)) and v>=0 else 0 for k,v in values.items()}
-        for k,v in values.items(): totals[k]+=v
-        peak=max(peak,values['input']+values['cacheRead']+values['cacheWrite'])
-        count+=1
-    return dict(toolEvents=tools,compactions=compactions,**outcomes.summary(),tokens=totals if count else None, measuredSteps=count, peakInputEstimate=peak if count else None)
+    return dict(toolEvents=tools, compactions=usage.compactions, **outcomes.summary(),
+                tokens=usage.totals if usage.steps else None, measuredSteps=usage.steps,
+                lastInputEstimate=usage.current, peakInputEstimate=usage.peak)
+
 
 def notify(c, event, message, *, root, plan, planning=False):
     n = c['notifications']
@@ -320,7 +314,7 @@ def queue_feedback(task, message):
         return pending
 
 
-def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, activity_label="OpenCode"):
+def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, activity_label="OpenCode", progress=None):
     verbose = os.environ.get("FORGE_VERBOSE") == "1"
     last_heartbeat = time.monotonic()
     live = Live()
@@ -343,6 +337,11 @@ def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, ac
                 event = json.loads(line)
                 if isinstance(event, dict):
                     live_metrics.feed(event)
+                    if progress and progress.feed(event):
+                        atomic(log.with_suffix('.progress.json'), json.dumps(progress.snapshot()))
+                        if progress.steps and progress.steps % 40 == 0:
+                            live.clear()
+                            print(f'[PROGRESS] iterations={progress.steps} repeated reads={progress.repeated}', flush=True)
                     last_activity = time.monotonic()
                     from context_manifest import permission_denied
                     if permission_denied(event):
@@ -423,6 +422,8 @@ def plan_digest(plan):
     return h.hexdigest()
 
 def main():
+    spacing = LaunchSpacing()
+    successful_probes = set()
     executor_approvals=set()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('command', choices=['run', 'status', 'resume', 'doctor', 'stats', 'models'])
@@ -644,6 +645,9 @@ def main():
                 prompt += '\nExact input documents: '+json.dumps(manifest_data['documents'],ensure_ascii=False)+'\nDo not search runner history; read additional source only when required.'
                 prompt += rules_instructions(rules_path, rules_cfg)
                 prompt += f'\nРабочая директория уже является корнем проекта. Используй git status, git diff, git log, git rev-parse HEAD, git ls-files --others --exclude-standard без -C, без конвейеров и перенаправлений. При отказе необязательной команды используй read/glob/grep; при отказе обязательной операции верни BLOCKED. Не изучай внутренности FORGE, конфиги engine или старые логи. Комментарии пользователю на русском.\nЗапиши подробный отчёт в {report}. Последним действием запиши JSON в {verdict} с полями status и summary (оба строки, summary непустая). Затем заверши работу. Не изменяй другие файлы runs и state.json.\n'
+                prompt += '\nКаждые 40 итераций и перед compress кратко обновляй черновик report.md: сделано, доказательства проверок, остаток. Не пиши verdict до завершения. Не перечитывай неизменённые диапазоны без причины.'
+                if role == 'executor' and not a.planning:
+                    prompt += '\nДо дорогих сборок сопоставь требования текущего шага и ARCHITECTURE.md с изменёнными объявлениями и потребителями. Исправь расхождения в рамках шага, запиши результат в отчёт. Выполни все обязательные проверки.'
                 (attempt / 'prompt.md').write_text(prompt)
                 session = None
                 retry = 0
@@ -653,6 +657,15 @@ def main():
                 immediate = False
                 fresh = lengths = repairs = 0
                 recovery = ''
+                repair_status = None
+                resume_mode = 'initial'
+                progress_file = None
+                prior = previous.get('progressIndex', '')
+                if (role == 'executor' and previous.get('step') == n and isinstance(prior, str)
+                        and re.fullmatch(r'executor-[a-f0-9]{12}/output-[0-9]+[.]progress[.]json', prior)):
+                    candidate = folder / prior
+                    if candidate.is_file() and candidate.resolve() == candidate:
+                        progress_file = candidate
                 limits = budget(c,model)
                 while quota_deadline or retry <= setting("retries"):
                     launch += 1
@@ -667,18 +680,20 @@ def main():
                         delay = min(900, setting("retry_delay") * 2 ** min(retry-1, 4)) + random.uniform(0, 5)
                         print(f'[{n}] Retry {retry}/{setting("retries")} in {duration(delay)}', flush=True)
                         wait(delay, "Retry backoff")
-                    elif setting("min_gap"):
-                        wait(setting("min_gap"), "Rate limit spacing")
-                    wait_seconds=time.monotonic()-wait_started
                     message = prompt if not session else f'Продолжи исходное задание без повторного аудита. Отчёт: {report}; вердикт: {verdict}.'
                     if recovery: message = recovery + '\n' + (prompt if not session else f'Артефакты: {report}, {verdict}. Допустимые статусы указаны в исходном задании. Не повторяй аудит.')
-                    if role == 'executor' and not a.planning:
+                    if repair_status:
+                        message = recovery
+                    elif progress_file:
+                        message += f'\nИндекс предыдущей попытки {progress_file} содержит пути и статусы инструментов, не доказательства. Сверь изменения, продолжи с оставшихся критериев. Не повторяй успешные проверки без изменения входов.'
+                    if not repair_status and role == 'executor' and not a.planning:
                         from agent_policy import ORCHESTRATION_NOTICE
                         message = ORCHESTRATION_NOTICE + '\n\n' + message
                         message += '\nНе используй rm -rf, sudo, git reset --hard, git clean -fd или force push. Для временных файлов используй новую директорию mktemp -d, если разрешено. Для ZIP предпочитай unzip -l или unzip -t. Не обходи запреты через другие инструменты. Запиши обязательные артефакты до итогового сообщения.\n'
-                    message += '\nЕсли используешь compress, обязательно передай topic — непустую содержательную строку о текущем этапе и сохраняемом контексте. Не вызывай compress без topic. При ошибке аргументов исправь их; не подменяй этим обязательные проверки.\n'
-                    message += '\nПри ошибке edit (oldString not found) перечитай актуальный файл, найди точный фрагмент с пробелами и переносами, повтори edit и проверь результат чтением. Успешная запись другого файла не исправляет исходную ошибку. Не заявляй об исправлении без проверки. Не обходи отказы разрешений.\n'
-                    if a.planning or role == 'reviewer':
+                    if not repair_status:
+                        message += '\nЕсли используешь compress, обязательно передай topic — непустую содержательную строку о текущем этапе и сохраняемом контексте. Не вызывай compress без topic. При ошибке аргументов исправь их; не подменяй этим обязательные проверки.\n'
+                        message += '\nПри ошибке edit (oldString not found) перечитай актуальный файл, найди точный фрагмент с пробелами и переносами, повтори edit и проверь результат чтением. Успешная запись другого файла не исправляет исходную ошибку. Не заявляй об исправлении без проверки. Не обходи отказы разрешений.\n'
+                    if not repair_status and (a.planning or role == 'reviewer'):
                         from agent_policy import DIAGNOSTIC_NOTICE, tool_inventory
                         message += '\n'+DIAGNOSTIC_NOTICE+'\nPATH inventory (availability only): '+json.dumps(tool_inventory())+'\n'
                     from orchestration import verify_workspace, agent_mode
@@ -690,6 +705,9 @@ def main():
                     else:
                         selected = select_agent(root, 'executor', c.get('projectOrchestration',{}))
                         selected, launch_env = executor_prepared
+                    if repair_status:
+                        from agent_policy import repair_environment
+                        selected, launch_env = repair_environment(root, selected, launch_env, [report, verdict])
                     if role == 'executor' and not a.planning:
                         policy=json.loads(launch_env.get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{}).get('permission',{})
                         denies={k:([p for p,v in val.items() if v=='deny'] if isinstance(val,dict) else ['*'] if val=='deny' else []) for k,val in policy.items()}
@@ -698,23 +716,39 @@ def main():
                     from agent_policy import check_artifact_permissions
                     check_artifact_permissions(root,launch_env,selected,[report,verdict])
                     print(f'[AGENT] requested primary: {selected}', flush=True)
+                    wait_seconds = time.monotonic() - wait_started
+                    cached_probe = False
                     if launch_env and launch == 1:
-                        from agent_policy import probe, executor_probe
-                        with span('permissionProbe'), busy('Checking actual OpenCode write permissions'):
-                            (probe if a.planning or role == "reviewer" else executor_probe)(root, selected, launch_env, model, attempt)
-                        if setting('min_gap'): wait(setting('min_gap'), 'Rate limit spacing after probe')
+                        from agent_policy import probe, executor_probe, executor_probe_key
+                        scoped = a.planning or role == 'reviewer'
+                        key = None if scoped else executor_probe_key(root, selected, launch_env, model)
+                        cached_probe = key is not None and key in successful_probes
+                        if not cached_probe:
+                            wait_seconds += spacing.before(setting('min_gap'), wait)
+                            with span('permissionProbe'), busy('Checking actual OpenCode write permissions'):
+                                (probe if scoped else executor_probe)(root, selected, launch_env, model, attempt)
+                            if key is not None:
+                                successful_probes.add(key)
+                    wait_seconds += spacing.before(setting('min_gap'), wait)
                     cmd = ['opencode','run','--dir',str(root.resolve()),'--format','json'] + (['--agent',selected] if selected else []) + (['--model',model] if model else []) + (['--session',session] if session else []) + [message]
                     # Remove stale verdict before retry, retain reports for diagnosis.
                     if verdict.exists(): verdict.rename(attempt / f'verdict-before-{launch}.json')
                     if report.exists(): report.rename(attempt / f'report-before-{launch}.md')
                     print(f'{prefix} {labels[role]} — attempt {launch} ({model})', flush=True)
                     log = attempt / f'output-{launch}.log'
+                    if role == 'executor' and not repair_status:
+                        state['current']['progressIndex'] = str(log.with_suffix('.progress.json').relative_to(folder))
                     state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion=VERSION, agentStartedAt=time.time())
                     save()
                     started = time.monotonic()
+                    progress = Progress()
                     with span("agent"):
-                        rc, found, reason = run_process(cmd, root, log, a.timeout, lambda: setting("idle_timeout"), limits, launch_env, activity_label=f"{prefix} {labels[role]}")
+                        rc, found, reason = run_process(cmd, root, log, a.timeout, lambda: setting("idle_timeout"), limits, launch_env, activity_label=f"{prefix} {labels[role]}", progress=progress)
+                    progress_file = log.with_suffix('.progress.json')
+                    atomic(progress_file, json.dumps(progress.snapshot()))
                     metrics = read_metrics(log)
+                    metrics.update(iterations=progress.steps, repeatedReads=progress.repeated,
+                                   recoveryMode=resume_mode, probeCacheHit=cached_probe)
                     print(f"[METRICS] {labels[role]} | {duration(time.monotonic()-started)} | peak: {metrics.get('peakInputEstimate')} | tokens: {metrics.get('tokens')} | compactions: {metrics.get('compactions')} | tool errors: {metrics.get('toolErrors')} (recovered: {metrics.get('recoveredToolErrors')}, unresolved/other: {metrics.get('otherToolErrors')})", flush=True)
                     if metrics.get('tokens'):
                         t=metrics['tokens']; denominator=t['input']+t['cacheRead']+t['cacheWrite']
@@ -724,6 +758,13 @@ def main():
                     session = found or session
                     if session: atomic(attempt / 'session.txt', session+'\n')
                     v, errors = artifact_check(verdict, report, role)
+                    if not errors and repair_status and v['status'] not in (repair_status, 'BLOCKED'):
+                        errors.append('Repair cannot change the prior verdict')
+                    if not errors and repair_status and v['status'] == repair_status:
+                        original = json.loads(repair_verdict.read_text())
+                        if v['summary'] != original['summary']:
+                            v['summary'] = original['summary']
+                            atomic(verdict, json.dumps(v, ensure_ascii=False))
                     if not errors and rules_cfg["enabled"] and rules_cfg["requireAcknowledgement"] and v["status"] != "BLOCKED" and not acknowledged(report): errors.append("Missing PROJECT_RULES acknowledgement in report")
                     metrics.update(artifactErrors=errors, finishReason=reason, recoverySessions=fresh, artifactRecoveries=repairs)
                     atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
@@ -746,25 +787,36 @@ def main():
                         raise RuntimeError(reason+'; no automatic retry. Log: '+str(log.relative_to(plan)))
                     print(f'[{n}] Failure: exit={rc}; {reason}; '+ '; '.join(errors), flush=True)
                     if reason == 'generation_length' or (rc == 0 and reason in ('','optional_artifact_recovery') and errors):
-                        peak = metrics.get('peakInputEstimate') or 0
                         if reason == 'generation_length':
                             lengths += 1
-                            new = lengths > limits['lengthRetries'] or peak >= limits['softContextTokens'] or not session
                             recovery = 'Лимит генерации исчерпан. Продолжи с существующих изменений, выполни только оставшиеся критерии и тесты. Не исследуй весь проект заново.'
                         else:
                             repairs += 1
                             if repairs > limits['artifactRetries']: raise RuntimeError('Artifact recovery limit: '+ '; '.join(errors))
-                            new = reason == 'optional_artifact_recovery' or peak >= limits['hardContextTokens'] or not session
                             recovery = 'Не повторяй запрещённые команды и не обходи ограничения. Используй безопасные разрешённые альтернативы; если обязательная проверка недоступна, сообщи BLOCKED. Восстановление артефактов: '+ '; '.join(errors)+'. Проверь фактическую готовность задачи, не заявляй DONE/APPROVED без доказательств. Создай корректные отчёт и verdict.'
-                        if new:
+                        mode = recovery_mode(metrics, session, limits, reason, lengths)
+                        if not repair_status and errors == ['Missing PROJECT_RULES acknowledgement in report']:
+                            repair_status = v['status']
+                            repair_report = attempt / f'report-before-{launch+1}.md'
+                            repair_verdict = attempt / f'verdict-before-{launch+1}.json'
+                        if repair_status:
+                            recovery = (f'Исправь только отчёт {repair_report} и вердикт {repair_verdict}. '
+                                        f'Прочитай реестр {rules_path} и применимые правила. Сохрани доказательства, добавь раздел PROJECT_RULES с прочитанными путями, ограничениями и конфликтами. '
+                                        f'Запиши полный отчёт в {report}, затем JSON в {verdict} с исходным статусом {repair_status} и непустым summary. '
+                                        'При недостатке доказательств верни BLOCKED с причиной. Не запускай сборки, не меняй код и не обходи запреты.')
+                            mode = 'fresh' if resume_mode != 'repair' else mode
+                        elif report.is_file():
+                            recovery += f' Черновик предыдущего отчёта: {attempt / f"report-before-{launch+1}.md"}.'
+                        resume_mode = 'repair' if repair_status else mode
+                        if mode == 'fresh':
                             fresh += 1
                             if fresh > limits['freshSessions']: raise RuntimeError('Fresh session recovery limit reached')
                             session = None
-                        print(f'[{n}] RECOVERY: {"fresh session" if new else "continue session"}; {recovery}',flush=True)
+                        print(f'[{n}] RECOVERY: {resume_mode}; {recovery}',flush=True)
                         immediate = True
-                        wait(setting('min_gap'), 'Rate limit spacing')
                         continue
-                    recovery = ''
+                    if not repair_status:
+                        recovery = ''
                     kind = error_kind(reason)
                     if kind in ('model_missing','forbidden','permanent','auth'):
                         if kind == 'auth': raise RuntimeError('Provider authentication failed; check credentials')
