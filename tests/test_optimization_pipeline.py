@@ -63,7 +63,7 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('SKILL.md', path.read_text())
         self.assertEqual(project_rules.inventory(entries)['project']['files'], 2)
 
-    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False):
+    def cycle(self, incomplete=False, fail=False, revision=False, multi=False, denial=False, interrupt=False, misplaced=False):
         def mock(name, **kwargs):
             return self.stack.enter_context(patch(name, **kwargs))
         self.stack.enter_context(patch.dict(os.environ, {}))
@@ -102,6 +102,18 @@ class Pipeline(unittest.TestCase):
             log.write_text('')
             if len(calls) == 1:
                 (cwd/'code').write_text('done')
+                if misplaced:
+                    folder = cwd / log.parent.relative_to(self.plan)
+                    folder.mkdir(parents=True)
+                    with log.open('w') as stream:
+                        for name, text in [('report.md', 'PROJECT_RULES proof'),
+                                           ('verdict.json', '{"status":"DONE","summary":"ok"}')]:
+                            path = folder / name
+                            path.write_text(text)
+                            state = dict(status='completed', input=dict(filePath=str(path), content=text))
+                            event = dict(type='tool_use', sessionID='sample', part=dict(tool='write', state=state))
+                            stream.write(json.dumps(event) + '\n')
+                    return 0, 'sample', ''
                 if denial:
                     return 1, 'sample', 'PERMISSION_DENIED: edit'
                 if interrupt:
@@ -126,6 +138,12 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(engine.main(),0)
         self.assertEqual((self.root/'code').read_text(), 'done')
         return calls
+
+    def test_misplaced_artifacts_still_require_review(self):
+        self.assertEqual(self.cycle(misplaced=True), ['executor', 'reviewer'])
+        metrics = next(self.plan.glob('runs/01/executor-*/metrics-1.json'))
+        self.assertCountEqual(json.loads(metrics.read_text())['relocatedArtifacts'], ['report.md', 'verdict.json'])
+        self.assertFalse(list((self.root/'runs').rglob('report.md')))
 
     def test_repair_and_receipt(self):
         self.assertEqual(self.cycle(), ['executor','repair','reviewer'])

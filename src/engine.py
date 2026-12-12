@@ -22,6 +22,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 
+import artifact_paths
 import quality_gates
 import evidence as bundles
 from project_rules import inventory, publish_registry
@@ -750,6 +751,9 @@ def main():
                         policy=json.loads(launch_env.get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{}).get('permission',{})
                         denies={k:([p for p,v in val.items() if v=='deny'] if isinstance(val,dict) else ['*'] if val=='deny' else []) for k,val in policy.items()}
                         message += '\nEffective explicit denials (not exhaustive): '+json.dumps({k:v for k,v in denies.items() if v},ensure_ascii=False)+'\n'
+                    implementation = role == 'executor' and not a.planning and not repair_status
+                    if implementation:
+                        message += f'\nЗаписывай артефакты только по абсолютным путям {report} и {verdict}. Не создавай runs/ в корне проекта.\n'
                     (attempt / f'launch-{launch}-prompt.md').write_text(message)
                     from agent_policy import check_artifact_permissions
                     check_artifact_permissions(root,launch_env,selected,[report,verdict])
@@ -775,6 +779,7 @@ def main():
                     cmd = ['opencode','run','--dir',str(root.resolve()),'--format','json'] + (['--agent',selected] if selected else []) + (['--model',model] if model else []) + (['--session',session] if session else []) + [message]
                     print(f'{prefix} {labels[role]} — attempt {launch} ({model})', flush=True)
                     log = attempt / f'output-{launch}.log'
+                    misplaced = artifact_paths.candidates(root, attempt) if implementation else {}
                     if role == 'executor' and not repair_status:
                         state['current']['progressIndex'] = str(log.with_suffix('.progress.json').relative_to(folder))
                     state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion=VERSION, agentStartedAt=time.time())
@@ -813,6 +818,11 @@ def main():
                     if session: atomic(attempt / 'session.txt', session+'\n')
                     if repair_tree and bundles.snapshot(root, runs) != repair_tree:
                         raise RuntimeError('Workspace changed during artifact repair; inspect changes before resume')
+                    if misplaced and rc == 0 and reason in ('', 'OPTIONAL_PERMISSION_DENIED'):
+                        restored = artifact_paths.reconcile(misplaced, log, session)
+                        if restored:
+                            metrics['relocatedArtifacts'] = restored
+                            print(f'{prefix} Relocated executor artifacts into {attempt}: {restored}', flush=True)
                     v, errors = artifact_check(verdict, report, role)
                     if role == 'executor' and not a.planning and final_step and not errors and v['status'] == 'DONE' and not bundles.final_report(plan):
                         errors.append('FINAL_REPORT.md: missing or empty')
