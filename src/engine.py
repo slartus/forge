@@ -212,7 +212,8 @@ def read_metrics(log):
 
 def notify(c, event, message, *, root, plan, planning=False):
     n = c['notifications']
-    if not n['enabled'] or not n.get(event): return
+    title_only = event == 'onStepStarted'
+    if not n['enabled'] or not (n['windowTitle'] if title_only else n.get(event)): return
     task = task_root(plan) if planning else plan
     # Keep path text on one line and out of terminal control sequences.
     project = re.sub(r'[\x00-\x1f\x7f-\x9f]', ' ', root.name or str(root))
@@ -221,10 +222,11 @@ def notify(c, event, message, *, root, plan, planning=False):
     message = f'Planning · {message}' if planning else message
     summary = f'{task_label} · {message}'
     if sys.stdout.isatty():
-        if n['terminalBell']:
+        if not title_only and n['terminalBell']:
             print('\a' * max(0, min(10, int(n['bellCount']))), end='', flush=True)
         if n['windowTitle']:
             print('\033]0;' + re.sub(r'[\x00-\x1f\x7f-\x9f]', '', f'{title} · {summary}') + '\007', end='', flush=True)
+    if title_only: return
     if sys.platform == 'darwin':
         def launch(cmd):
             try:
@@ -645,6 +647,7 @@ def main():
             feedback = previous.get('feedback', '') if previous.get('step') == n else ''
             state.pop('completedAt', None)
             state['current'] = {'step': n, 'status': 'RUNNING', 'feedback': feedback}; save()
+            announce('onStepStarted', f'Step {n}/{len(steps):02} RUNNING')
             rules_cfg = c["projectRules"]
             def agent(role, models, prompt):
                 models = [m for m in models if healthy(m)]

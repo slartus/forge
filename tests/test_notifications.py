@@ -48,3 +48,26 @@ class NotificationTests(unittest.TestCase):
         notify(config, "onBlocked", "Step 01: BLOCKED", root=self.root, plan=self.task)
         self.which.assert_not_called()
         self.launch.assert_not_called()
+
+    @patch("engine.print")
+    def test_next_step_replaces_pause_title_without_alerts(self, output):
+        with patch("engine.sys.stdout.isatty", return_value=True):
+            notify(DEFAULTS, "onStepAccepted", "Step 01 ACCEPTED — next step in 30s",
+                   root=self.root, plan=self.task)
+            self.assertIn("next step", output.call_args.args[0])
+            output.reset_mock()
+            self.launch.reset_mock()
+            notify(DEFAULTS, "onStepStarted", "Step 02/03 RUNNING", root=self.root, plan=self.task)
+            output.assert_called_once_with(
+                "\033]0;FORGE · sample workspace #1 · sample-task-a1b2c3d4 · Step 02/03 RUNNING\007",
+                end="", flush=True)
+            self.launch.assert_not_called()
+
+    @patch("engine.print")
+    def test_step_title_respects_settings_and_redirects(self, output):
+        for tty, overrides in [(False, {}), (True, {"windowTitle": False}), (True, {"enabled": False})]:
+            config = {"notifications": dict(DEFAULTS["notifications"], **overrides)}
+            with patch("engine.sys.stdout.isatty", return_value=tty):
+                notify(config, "onStepStarted", "Step 02/03 RUNNING", root=self.root, plan=self.task)
+        output.assert_not_called()
+        self.launch.assert_not_called()
