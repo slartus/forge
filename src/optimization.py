@@ -61,7 +61,11 @@ class LaunchSpacing:
 
 class Progress:
     """Small, bounded index of observed events. Never treat it as proof of success."""
-    def __init__(self):
+    def __init__(self, interval=40):
+        self.interval = interval
+        self.commands = set()
+        self.repeated_commands = self.last_write = 0
+        self.tool_intervals = []
         self.steps = self.reads = self.repeated = 0
         self.seen = set()
         self.changed = []
@@ -70,7 +74,7 @@ class Progress:
     def feed(self, event):
         if event.get('type') == 'step_finish':
             self.steps += 1
-            return self.steps % 40 == 0
+            return self.steps % self.interval == 0
         if event.get('type') != 'tool_use':
             return False
         part = event.get('part') or {}
@@ -81,12 +85,22 @@ class Progress:
         tool = part.get('tool')
         path = str(args.get('filePath') or '')[:384]
         status = state.get('status')
+        clock = state.get('time') or {}
+        if status in ('completed','error') and isinstance(clock, dict):
+            start, end = clock.get('start'), clock.get('end')
+            if type(start) is int and type(end) is int and end >= start:
+                self.tool_intervals.append((start,end))
+        if tool == 'bash' and status in ('completed','error') and args.get('command'):
+            key = hashlib.sha256(json.dumps(args, sort_keys=True).encode()).digest()
+            self.repeated_commands += int(key in self.commands)
+            self.commands.add(key)
         if tool == 'read' and path and status == 'completed':
             key = (path, str(args.get('offset')), str(args.get('limit')))
             self.reads += 1
             self.repeated += int(key in self.seen)
             self.seen.add(key)
         if tool in ('edit', 'write', 'apply_patch') and status == 'completed':
+            self.last_write = self.steps
             if path:
                 self.changed = ([p for p in self.changed if p != path] + [path])[-24:]
             self.seen = {k for k in self.seen if path and k[0] != path}
@@ -94,14 +108,28 @@ class Progress:
             self.recent = (self.recent + [(tool, status, self.steps)])[-8:]
         return tool == 'compress'
 
+    def tool_seconds(self):
+        if not self.tool_intervals:
+            return None
+        total = right = 0
+        for start,end in sorted(self.tool_intervals):
+            total += max(0, end-max(start,right))
+            right = max(right,end)
+        return total/1000
+
     def snapshot(self):
         return dict(iterations=self.steps, reads=self.reads, repeatedReads=self.repeated,
+                    repeatedCommands=self.repeated_commands, iterationsSinceWrite=self.steps-self.last_write,
                     recentWrites=self.changed, recentTools=self.recent)
 
 
 def recovery_mode(metrics, session, limits, reason, lengths):
     current = metrics.get('lastInputEstimate') or metrics.get('peakInputEstimate') or 0
     if not session or reason == 'optional_artifact_recovery':
+        return 'fresh'
+    if (metrics.get('iterationsSinceWrite', 0) >= limits.get('stalledIterations', 40)
+            and (metrics.get('repeatedCommands', 0) + metrics.get('repeatedReads', 0)
+                 >= limits.get('repeatThreshold', 8) or metrics.get('compactions', 0) >= limits.get('compressionThreshold', 3))):
         return 'fresh'
     if reason == 'generation_length':
         fresh = lengths > limits['lengthRetries'] or current >= limits['softContextTokens']

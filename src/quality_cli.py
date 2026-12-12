@@ -40,6 +40,7 @@ def cli(root, args, ask=input):
         if name in ('add','edit','remove'): q.add_argument('id')
         if name in ('add','edit'):
             q.add_argument('--type'); q.add_argument('--stage',choices=['step','final']); q.add_argument('--steps',nargs='+'); q.add_argument('--timeout',type=int); q.add_argument('--optional',action='store_true'); q.add_argument('--required',action='store_true'); q.add_argument('--command'); q.add_argument('--manual',action='store_true')
+            q.add_argument('--json-report', metavar='PATH', help='Require a fresh project-relative JSON file with passed=true. Empty string clears the setting.')
             q.add_argument('--kind', choices=['fixer', 'validator'],
                            help='Fixers may edit code; validators check the post-fixer result (default: validator)')
             q.add_argument('--changed-paths', nargs='*', metavar='GLOB',
@@ -93,7 +94,7 @@ def cli(root, args, ask=input):
             return 0
         if a.action=='list': print(json.dumps(cfg,ensure_ascii=False,indent=2)); return 0
         if a.action=='status':
-            paths=sorted([*(base/'quality-runs').glob('*/QUALITY_GATES.json'), *base.glob('*/runs/*/*/quality-*/QUALITY_GATES.json')],key=lambda x:x.stat().st_mtime,reverse=True)
+            paths=sorted([*(base/'quality-runs').glob('*/QUALITY_GATES.json'), *base.glob('*/runs/*/quality-*/QUALITY_GATES.json'), *base.glob('*/runs/*/*/quality-*/QUALITY_GATES.json')],key=lambda x:x.stat().st_mtime,reverse=True)
             if not paths: print('No quality runs'); return 0
             print(paths[0]); print(paths[0].read_text()); return 0
         if a.action=='init':
@@ -148,6 +149,10 @@ def cli(root, args, ask=input):
         if a.stage=='final' and a.steps is None: c.pop('steps',None)
         if a.optional or a.required: c['required']=a.required
         if a.command is not None: c['argv']=shlex.split(a.command)
+        if a.json_report:
+            c['jsonReport'] = a.json_report
+        if a.manual or a.json_report == '':
+            c.pop('jsonReport', None)
         if a.manual: c.pop('argv',None)
         if existing is None: checks.append(c)
         save(); return 0

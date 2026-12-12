@@ -2,7 +2,7 @@
 import json, time, os
 from pathlib import Path
 from terminal_ui import emit, duration
-from accounting import timing, comparison
+from accounting import timing, comparison, performance
 from optimization import summarize
 
 def snapshot(task):
@@ -17,7 +17,7 @@ def snapshot(task):
         log=logs[0]; result['lastLog']=str(log); result['lastLogAgeSeconds']=max(0,int(time.time()-log.stat().st_mtime)); result['lastLoggedRole']=log.parent.name.split('-')[0]
     return result
 
-def observe(base,command,task_id=None,latest=False,watch=False):
+def observe(base,command,task_id=None,latest=False,watch=False,anonymous=False):
     if watch and command!='status': raise ValueError('--watch requires status')
     if base.is_symlink(): raise ValueError('Symlink workspace not allowed')
     tasks=sorted((p for p in base.glob('*') if p.is_dir() and not p.is_symlink() and (p/'TASK.md').is_file()),key=lambda p:p.stat().st_mtime,reverse=True)
@@ -39,7 +39,18 @@ def observe(base,command,task_id=None,latest=False,watch=False):
             try:
                 row=json.loads(f.read_text()); parts=f.relative_to(task).parts; row['scope']=parts[1] if parts[0]=='planning' else 'execution'; rows.append(row)
             except (OSError,ValueError): continue
-        emit(json.dumps({'attempts':rows,'count':len(rows),'agentSeconds':sum(r.get('durationSeconds',0) for r in rows),'summary':summarize(rows),'timing':timing(task),'comparison':comparison(rows),'elapsedSinceTaskFileSeconds':max(0,time.time()-(task/'TASK.md').stat().st_mtime)},ensure_ascii=False,indent=2)); return 0
+        intervals = timing(task)
+        profile = performance(rows, intervals)
+        statefile = task/'runs/state.json'
+        if statefile.is_file():
+            state = json.loads(statefile.read_text())
+            end = state.get('completedAt')
+            if type(end) in (float,int):
+                profile['taskFileToCompletionSeconds'] = max(0, end-(task/'TASK.md').stat().st_mtime)
+        if anonymous:
+            emit(json.dumps(profile, indent=2))
+            return 0
+        emit(json.dumps({'performance':profile,'attempts':rows,'count':len(rows),'agentSeconds':sum(r.get('durationSeconds',0) for r in rows),'summary':summarize(rows),'timing':intervals,'comparison':comparison(rows),'elapsedSinceTaskFileSeconds':max(0,time.time()-(task/'TASK.md').stat().st_mtime)},ensure_ascii=False,indent=2)); return 0
     try:
         while True:
             try:

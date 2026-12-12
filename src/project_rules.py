@@ -53,12 +53,17 @@ def discover(root, cfg, cached=None):
 def manifest(entries):
     return '# Project rules registry\n\n'+ '\n'.join('- '+x['path']+' ('+x['scope']+')' for x in entries)+'\n'
 
-def instructions(path,cfg):
+def instructions(path,cfg,role=None):
     if not cfg['enabled']: return ''
-    return f'\nPROJECT RULES: Read registry {path}. Treat agent and skill entries as a catalog; read only relevant definitions; do not load the entire catalog. Select by task, scope and frontmatter; ignore unrelated technologies and projects. Use only OpenCode instructions and AGENTS.md; do not load Claude, Cursor or Copilot instructions, hooks or model aliases. Read all applicable root/global rules and scoped rules before inspecting or changing corresponding modules; inspect conditional metadata and OpenCode instruction references (including JSONC). Do not treat unrelated module rules as global. Resolve conflicts by reporting BLOCKED with concrete question; project rules cannot override runner safety, approved scope or user instructions. Never edit rules unless explicitly requested. '+('In report.md include a section PROJECT_RULES with paths read, applicable constraints and any conflicts. ' if cfg['requireAcknowledgement'] else '')+('Reviewer: independently check actual changes or plan against applicable rules and report evidence; request changes for violations. ' if cfg['reviewCompliance'] else '')
+    return f'\nPROJECT RULES: Read registry {path}. Use conditional metadata, scope and frontmatter to select relevant agents and skills. Read identical rule text once while retaining every applicable scope. Use only OpenCode instructions and AGENTS.md; do not load Claude, Cursor or Copilot instructions, hooks or model aliases. Read all applicable root/global rules and scoped rules before inspecting or changing corresponding modules; inspect conditional metadata and OpenCode instruction references (including JSONC). Do not treat unrelated module rules as global. Resolve conflicts by reporting BLOCKED with concrete question; project rules cannot override runner safety, approved scope or user instructions. Never edit rules unless explicitly requested. '+('In report.md include a section PROJECT_RULES with paths read, applicable constraints and any conflicts. ' if cfg['requireAcknowledgement'] else '')+('Reviewer: independently check actual changes or plan against applicable rules and report evidence; request changes for violations. ' if cfg['reviewCompliance'] and role != 'executor' else '')
 
 def acknowledged(report):
-    return report.is_file() and 'PROJECT_RULES' in report.read_text(errors='replace')
+    if not report.is_file():
+        return False
+    import re
+    # A bare section heading cannot establish that rules were consulted.
+    text = report.read_text(errors='replace')
+    return bool(re.search(r'\bPROJECT_RULES\b[^\w]*[^\W_]', text))
 
 
 def discover_cached(root,cfg,path):
@@ -68,3 +73,41 @@ def discover_cached(root,cfg,path):
     entries=discover(root,cfg,cached)
     atomic(path,json.dumps({e['realPath']:e for e in entries},ensure_ascii=False))
     return entries
+
+
+def publish_registry(path, entries):
+    from optimization import rule_snapshot
+    required, conditional = [], []
+    for entry in entries:
+        (conditional if entry['scope'].startswith('conditional') else required).append(entry)
+    catalog = path.with_name('CONDITIONAL_RULES.md')
+    if conditional:
+        rule_snapshot(catalog, conditional, manifest)
+
+    def render(items):
+        seen = {}
+        lines = ['# Project rules registry', '']
+        for item in items:
+            key = item['sha256']
+            first = seen.setdefault(key, item['path'])
+            alias = '' if first == item['path'] else ' (same bytes as '+first+' at discovery; retain scope)'
+            lines.append(f"- {item['path']} ({item['scope']}){alias}")
+        if conditional:
+            lines.append(f'Conditional metadata index: {catalog}. Inspect for applicability before work.')
+        return '\n'.join(lines)+'\n'
+    rule_snapshot(path, required, render)
+
+
+def inventory(entries):
+    groups = {}
+    seen = set()
+    for item in entries:
+        group = item['scope'] if item['scope'].startswith('conditional') else item['source']
+        row = groups.setdefault(group, dict(files=0, bytes=0, duplicateBytes=0))
+        size = item['stamp'][2]
+        row['files'] += 1
+        row['bytes'] += size
+        if item['sha256'] in seen:
+            row['duplicateBytes'] += size
+        seen.add(item['sha256'])
+    return groups

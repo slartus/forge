@@ -116,7 +116,7 @@ Create AUDIT.md, README.md, ARCHITECTURE.md, PROTOCOL.md and contiguous steps/01
 
 Planner. Granularity {mode}. {PLANNING_GRANULARITY[mode]}
 Keep code, tests, configuration, packaging and documentation for the same result together across files, layers and modules. Investigate existing behavior and contracts in AUDIT.md during planning. A layer boundary, research alone, or a repeated build/check for the same result is insufficient reason for a step. For each boundary in a multi-step plan, explain in README.md what can be accepted independently and why acceptance matters before moving on.
-Each step specifies goal, scope, acceptance, tests, dependencies and handoff. Avoid empty steps and separate commits/PRs unless requested. The runner adds the final integration step.
+Each step specifies goal, scope, acceptance, tests, dependencies and handoff. Estimate files, components, independent criteria, dependency chains, test cost and context per step. Split oversized results at independently verifiable boundaries. Reviewer checks these estimates. Avoid empty steps and separate commits/PRs unless requested. The runner adds the final integration step.
 
 Independent reviewer. Check coverage, factual claims and feasibility. Apply the same granularity rule to every boundary. Return CHANGES_REQUESTED if the plan splits one result without a concrete reason for independent acceptance. Name the steps to merge and the result they should deliver together. User-facing comments in Russian.\n''')
         if engine(root,stage,'run',once=True,planning=True):
@@ -213,7 +213,8 @@ def main(argv=None):
         step = queue_feedback(task, feedback.message)
         print(f'[{task.name}] Feedback queued for step {step}', flush=True)
         return 0
-    p=argparse.ArgumentParser(description='FORGE autonomous task runner'); p.add_argument('text',nargs='?'); p.add_argument('id',nargs='?'); p.add_argument('--latest',action='store_true',help=argparse.SUPPRESS); p.add_argument('--task'); p.add_argument('--file',type=Path); p.add_argument('--unattended',action='store_true'); p.add_argument('--yes',action='store_true'); p.add_argument('--plan-only',action='store_true'); p.add_argument('--once',action='store_true'); p.add_argument('--watch',action='store_true'); a=p.parse_args(argv)
+    p=argparse.ArgumentParser(description='FORGE autonomous task runner'); p.add_argument('text',nargs='?'); p.add_argument('id',nargs='?'); p.add_argument('--latest',action='store_true',help=argparse.SUPPRESS); p.add_argument('--task'); p.add_argument('--file',type=Path); p.add_argument('--unattended',action='store_true'); p.add_argument('--yes',action='store_true'); p.add_argument('--plan-only',action='store_true'); p.add_argument('--once',action='store_true'); p.add_argument('--watch',action='store_true'); p.add_argument('--anonymous',action='store_true',help='Export numeric performance data with forge stats'); a=p.parse_args(argv)
+    if a.anonymous and a.text != 'stats': p.error('--anonymous requires stats')
     if a.unattended: os.environ['FORGE_UNATTENDED']='1'
     if os.environ.get('FORGE_UNATTENDED')=='1': a.yes=True
     if a.text=='setup' and not a.id:
@@ -232,7 +233,7 @@ def main(argv=None):
     root=project_root(); base=root/'.forge'
     if not a.task and not a.file and a.text in ('status','stats','report','tasks'):
         from observer import observe
-        return observe(base,a.text,a.id,a.latest,a.watch)
+        return observe(base,a.text,a.id,a.latest,a.watch,anonymous=a.anonymous)
     if a.watch: p.error('--watch requires status')
     base.mkdir(exist_ok=True)
     if base.is_symlink(): raise ValueError('Symlink workspace not allowed')

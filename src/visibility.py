@@ -1,7 +1,7 @@
 """Streaming metrics; no additional model calls."""
 class Metrics:
     def __init__(self):
-        self.totals=dict(input=0,output=0,reasoning=0,cacheRead=0,cacheWrite=0); self.current=None; self.peak=None; self.steps=0; self.compactions=0
+        self.totals=dict(input=0,output=0,reasoning=0,cacheRead=0,cacheWrite=0); self.initial=None; self.current=None; self.peak=None; self.steps=0; self.compactions=0
     def feed(self,event):
         p=event.get('part') or {}
         if event.get('type')=='tool_use' and p.get('tool')=='compress' and (p.get('state') or {}).get('status')=='completed': self.compactions+=1
@@ -9,6 +9,7 @@ class Metrics:
         t=p['tokens']; c=t.get('cache') or {}; vals=dict(input=t.get('input'),output=t.get('output'),reasoning=t.get('reasoning'),cacheRead=c.get('read'),cacheWrite=c.get('write'))
         for k,v in vals.items(): vals[k]=v if isinstance(v,(int,float)) and v>=0 else 0; self.totals[k]+=vals[k]
         self.current=vals['input']+vals['cacheRead']+vals['cacheWrite']; self.peak=max(self.peak or 0,self.current); self.steps+=1
+        if self.initial is None: self.initial = self.current
     def label(self,limits=None):
         if self.current is None: return 'Context: n/a'
         t=self.totals; inp=t['input']+t['cacheRead']+t['cacheWrite']; cache=f'{100*t["cacheRead"]/inp:.0f}%' if inp else 'n/a'; level=''

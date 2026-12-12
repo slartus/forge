@@ -26,3 +26,7 @@ Run `PYTHONPATH=src python3 -m unittest discover -s tests -v` from the repositor
 Use only synthetic examples, including task IDs, session IDs, commit hashes, paths and logs. Never distribute private project names, endpoints, credentials, personal identifiers or environment-specific defaults. Keep private denylists outside the repository. Inspect the actual release archive and run `tools/release_check.py` before publication.
 
 Update documentation and CLI help for behavior changes. Report actual test results, limitations and unverified assumptions. Never claim unfinished work is complete.
+
+## Performance regression checks
+- Keep the synthetic replay in tools/optimization_benchmark.py compatible with the baseline runtime. Report prompt bytes separately from model context and include the actual gate count.
+- Test missing evidence, mutated worktrees and interrupted runs when changing acceptance or recovery. Keep anonymous diagnostics on a fixed allowlist.

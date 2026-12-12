@@ -56,8 +56,8 @@ def changed(root, baseline='HEAD', snapshot=None):
         paths += git('ls-files', '--others', '--exclude-standard', '-z')
     return sorted({path for path in paths if path and not path.startswith('.forge/')})
 
-def select(registry, paths, final=False):
-    selected=set(); gaps=[]
+def select(registry, paths, final=False, dependents=None):
+    selected=set(); gaps=[]; affected=set()
     for path in paths:
         if path.startswith('.forge/'): continue
         matches=[m for m in registry['modules'] if m=='.' or path.startswith(m+'/')]
@@ -75,10 +75,20 @@ def select(registry, paths, final=False):
         elif source.startswith('common'):
             names=('testAndroidHostTest','testDebugUnitTest','jvmTest','test','compileKotlinIosSimulatorArm64')
         else: names=('testAndroidHostTest','testDebugUnitTest','jvmTest','test','compileDebugKotlin','compileAndroidMain')
+        affected.add(module)
         available=[tasks[n] for n in names if n in tasks]
         if not available: gaps.append(path)
         selected.update(available)
         if path.endswith(('.sq','.sqm')): gaps.append('Migration verification: '+path)
+    # Only explicitly configured edges between approved catalog entries.
+    pending = list(affected)
+    visited = set()
+    while pending:
+        for consumer in (dependents or {}).get(pending.pop(), []):
+            if consumer not in visited:
+                visited.add(consumer)
+                selected.update(registry['modules'][consumer].values())
+                pending.append(consumer)
     checks=[]
     for t in sorted(selected):
         checks.append({'id':'gradle-'+hashlib.sha256(t.encode()).hexdigest()[:16],'type':'build' if ':compile' in t else 'unit','stage':'final' if final else 'step','required':True,'argv':['./gradlew',t],'timeoutSeconds':1800})
@@ -96,12 +106,21 @@ def effective(cfg,root,paths,final):
     registry=cfg.get('gradleDiscovery')
     if not registry: return cfg,[]
     require_fresh_catalog(cfg, root)
-    checks,gaps=select(registry,paths,final)
+    checks,gaps=select(registry,paths,final,cfg.get('dependentModules'))
     result=dict(cfg,checks=list(cfg['checks']))
     existing = {
         tuple(c.get('argv') or []) for c in result['checks']
         if c.get('stage', 'final') == ('final' if final else 'step')
         and c.get('kind', 'validator') == 'validator' and not c.get('changedPaths')
+        and not c.get('steps') and c.get('required', True)
     }
-    result['checks'].extend(c for c in checks if tuple(c['argv']) not in existing)
+    pending = [c for c in checks if tuple(c['argv']) not in existing]
+    if cfg.get('batchGradle') and len(pending) > 1:
+        argv = ['./gradlew'] + [check['argv'][1] for check in pending]
+        key = hashlib.sha256(json.dumps(argv).encode()).hexdigest()[:16]
+        pending = [dict(pending[0], id='batch-'+key, argv=argv, type='build',
+                        timeoutSeconds=sum(c['timeoutSeconds'] for c in pending))]
+    result['checks'].extend(pending)
+    if len({c['id'] for c in result['checks']}) != len(result['checks']):
+        raise ValueError('Discovery conflicts with configured quality gate id')
     return result,gaps

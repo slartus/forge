@@ -58,7 +58,11 @@
     "hardContextTokens": 100000,
     "lengthRetries": 1,
     "freshSessions": 3,
-    "artifactRetries": 2
+    "artifactRetries": 2,
+    "progressInterval": 40,
+    "stalledIterations": 40,
+    "repeatThreshold": 8,
+    "compressionThreshold": 3
   },
   "projectRules": {
     "enabled": true,
@@ -72,6 +76,8 @@
   },
   "qualityGates": {
     "mode": "auto",
+    "batchGradle": false,
+    "requireFinalValidator": false,
     "checks": []
   }
 }

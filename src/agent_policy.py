@@ -168,7 +168,7 @@ def verify_registered(root, name, env, definition):
     return actual
 
 
-def executor_launch(root, name, cfg, approvals):
+def executor_launch(root, name, cfg, approvals, inventory=None):
     """Use an autonomous primary executor while preserving explicit denials."""
     from terminal_ui import busy
     from accounting import span
@@ -176,6 +176,10 @@ def executor_launch(root, name, cfg, approvals):
     # Read effective config rather than guessing YAML merge semantics.
     with span("permissionCheck"), busy("Reading effective OpenCode configuration"):
         effective=read_effective_config(root, allow_missing_agents=name=='build')
+    if inventory is not None:
+        for key in ('mcp','agent','instructions','plugin','tools'):
+            value = effective.get(key)
+            inventory[key] = len(value) if isinstance(value, (dict,list)) else None
     original=effective['agent'].get(name)
     if original is None and name=='build':
         # Built-in OpenCode agents may be absent from debug config. Verify the
@@ -284,10 +288,8 @@ def probe(root, name, env, model, attempt, timeout=120):
     from context_manifest import permission_denied
     root=Path(root).resolve(); attempt=Path(attempt).resolve()
     token=uuid.uuid4().hex
-    from orchestration import verify_workspace
-    from accounting import span
     from terminal_ui import busy
-    with span('permissionCheck'), busy('Verifying temporary agent configuration'):
+    with busy('Verifying temporary agent configuration'):
         verify_registered(root, name, env, json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent'][name])
     allowed=attempt/'report.md'; forbidden=attempt/('forbidden-probe-'+token+'.txt')
     if allowed.exists() or forbidden.exists(): raise ValueError('Probe requires fresh artifacts')
@@ -380,16 +382,17 @@ def check_artifact_permissions(root, env, name, paths):
 
 
 def repair_environment(root, name, env, paths):
-    """Narrow the existing role to writing two previously authorized files."""
+    """Narrow the existing role to previously authorized artifacts."""
     check_artifact_permissions(root, env, name, paths)
     content = json.loads(env['OPENCODE_CONFIG_CONTENT'])
     definition = content['agent'].pop(name)
     name = 'forge-artifact-repair'
-    if name in content['agent'] or name in read_effective_config(root, env)['agent']:
+    effective = read_effective_config(root, env)
+    if name in content['agent'] or name in effective['agent']:
         raise ValueError('Reserved repair agent already defined')
     content['agent'][name] = definition
     content['default_agent'] = name
-    definition['prompt'] = 'Repair only the two specified artifacts using existing evidence. Never implement, delegate or run commands. Return BLOCKED if evidence is insufficient.'
+    definition['prompt'] = 'Repair only the specified artifacts using existing evidence. Never implement, delegate or run commands. Return BLOCKED if evidence is insufficient.'
     rules = {'*': 'deny'}
     for path in paths:
         relative = path.resolve().relative_to(root.resolve()).as_posix()
@@ -399,15 +402,33 @@ def repair_environment(root, name, env, paths):
             rules[unicodedata.normalize(form, relative)] = 'allow'
     original = definition['permission']
     policy = {'*': 'deny'}
-    policy['read'] = original.get('read', original.get('*', 'deny'))
+    read = original.get('read', original.get('*', 'deny'))
+    global_rules = effective.get('permission', {})
+    # Do not let a temporary role override a global read denial.
+    if isinstance(global_rules, str):
+        global_rules = {'*':global_rules}
+    for key in ('*', 'read'):
+        rule = global_rules.get(key, {})
+        if isinstance(rule, str):
+            rule = {'*':rule}
+        if rule.get('*') == 'deny':
+            read = 'deny'
+            break
+        for pattern, action in rule.items():
+            if action == 'deny':
+                if isinstance(read, str):
+                    read = {'*':read}
+                read.pop(pattern, None)
+                read[pattern] = 'deny'
+    policy['read'] = read
     policy.update(edit=rules, bash={'*':'deny'}, task={'*':'deny'}, external_directory='deny')
     definition['permission'] = policy
     narrowed = {**env, 'OPENCODE_CONFIG_CONTENT': json.dumps(content)}
-    verify_registered(root, name, narrowed, definition)
+    # probe() verifies both debug outputs immediately before the real smoke test.
     return name, narrowed
 
 
-def executor_probe_key(root, name, env, model):
+def executor_probe_key(root, name, env, model, attempt=None):
     """Process-local only. Keep ordered permission maps and never persist config."""
     import hashlib, shutil
     binary = shutil.which('opencode')
@@ -421,8 +442,27 @@ def executor_probe_key(root, name, env, model):
             raise ValueError('Executor configuration changed before probe')
     folders = [str(p.resolve()) for p in (root/'build', root/'.gradle', root/'generated')
                if p.is_dir() and not p.is_symlink()]
+    import subprocess
+    try:
+        version = subprocess.check_output([binary, '--version'], cwd=root, stderr=subprocess.DEVNULL, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not version:
+        return None
+    files = {}
+    home = Path(os.environ.get('XDG_CONFIG_HOME', Path.home()/'.config')) / 'opencode'
+    for folder in (root, root/'.opencode', home):
+        for config in [folder/'opencode.json', folder/'opencode.jsonc', folder/'AGENTS.md',
+                       folder/'agents'/(name+'.md')]:
+            if config.is_file():
+                files[str(config)] = hashlib.sha256(config.read_bytes()).hexdigest()
+    scope = str(attempt.resolve()) if attempt else None
+    if attempt:
+        edits = actual['permission']['edit']
+        if list(edits) == ['*'] and edits['*'] == 'allow':
+            scope = str(attempt.parent.parent.resolve())
     stat = os.stat(binary)
     signature = [str(root.resolve()), name, model, binary, stat.st_dev, stat.st_ino,
-                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, folders,
+                 stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, folders, version.hex(), files, scope,
                  dict(os.environ), env, effective]
     return hashlib.sha256(json.dumps(signature).encode()).digest()

@@ -23,11 +23,13 @@ from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 
 import quality_gates
+import evidence as bundles
+from project_rules import inventory, publish_registry
 from version_manager import VERSION
 from orchestration import select_agent, activity
-from optimization import LaunchSpacing, Progress, recovery_mode, role_context, budget, summarize, rule_snapshot, revision_diff
+from optimization import LaunchSpacing, Progress, recovery_mode, role_context, budget, summarize, revision_diff
 from accounting import span, timing, task_root, comparison
-from project_rules import DEFAULT_RULES, discover_cached as discover_rules, manifest as rules_manifest, instructions as rules_instructions, acknowledged
+from project_rules import DEFAULT_RULES, discover_cached as discover_rules, instructions as rules_instructions, acknowledged
 
 DEFAULTS = {'timezone': 'UTC', 'days': [], 'from': '00:00', 'to': '23:59', 'exceptions': {}, 'quotaGroup': 'default', 'rpm': None, 'tpm': None, 'reservePercent': 0, 'quotaPolicy': 'WAIT', 'quotaWaitSeconds': 60, 'maxQuotaWaitSeconds': 86400, 'restricted': {'retries': 12, 'retry_delay': 65, 'min_gap': 20, 'idle_timeout': 1200}, 'unrestricted': {'retries': 8, 'retry_delay': 10, 'min_gap': 0, 'idle_timeout': 600}, 'stepDelaySeconds': 0}
 
@@ -37,16 +39,22 @@ DEFAULTS["notifications"] = {'enabled': True, 'macosNotification': True, 'termin
 
 DEFAULTS['models'] = {'executor': {'primary': '', 'fallbacks': []}, 'reviewer': {'primary': '', 'fallbacks': []}, 'preferDifferentModels': False, 'reloadBetweenSteps': True, 'quotaGroups': {}, 'fallbackAfterFailures': 2, 'healthTtlSeconds': 1800, 'healthCheckTimeout': 120, 'allowedProviders': []}
 
-DEFAULTS['recovery'] = dict(softContextTokens=80000, hardContextTokens=100000, lengthRetries=1, freshSessions=3, artifactRetries=2)
+DEFAULTS['recovery'] = dict(softContextTokens=80000, hardContextTokens=100000, lengthRetries=1, freshSessions=3, artifactRetries=2, progressInterval=40, stalledIterations=40, repeatThreshold=8, compressionThreshold=3)
 
-def artifact_check(verdict, report, role):
+def artifact_check(verdict, report, role, *, normalize=True):
     errors = []
     v = None
+    if verdict.is_symlink() or report.is_symlink():
+        raise ValueError('Refusing symlink artifact')
     try:
-        v = json.loads(verdict.read_text())
+        raw = verdict.read_text()
+        fenced = re.fullmatch(r'\s*```(?:json)?\s*\n(.*?)\n```\s*', raw, re.DOTALL)
+        v = json.loads(fenced.group(1) if fenced and normalize else raw)
         allowed = {'DONE','BLOCKED'} if role == 'executor' else {'APPROVED','CHANGES_REQUESTED','BLOCKED'}
-        if not isinstance(v, dict) or v.get('status') not in allowed or not isinstance(v.get('summary'), str) or not v['summary'].strip():
+        if not isinstance(v, dict) or not isinstance(v.get('status'), str) or v.get('status') not in allowed or not isinstance(v.get('summary'), str) or not v['summary'].strip():
             errors.append('verdict.json: invalid status or summary')
+        elif fenced:
+            atomic(verdict, fenced.group(1)+'\n')
     except (OSError, ValueError) as e: errors.append('verdict.json: '+(e.strerror or type(e).__name__ if isinstance(e,OSError) else str(e)))
     try:
         if not report.read_text().strip(): errors.append('report.md: empty')
@@ -84,7 +92,7 @@ def recover_delegation(folder, previous, step, require_ack=False):
             if isinstance(event,dict) and permission_denied(event): denied.append(event['part'].get('tool'))
         if 'task' not in denied or any(t not in ('task','bash','glob','grep','list','read') for t in denied): return None
         report = attempt/'report.md'
-        v, errors = artifact_check(attempt/'verdict.json', report, 'executor')
+        v, errors = artifact_check(attempt/'verdict.json', report, 'executor', normalize=False)
         if errors or v['status'] != 'DONE' or (require_ack and not acknowledged(report)): return None
         return v, report, metrics.get('requestedModel')
     except (OSError, ValueError, TypeError, KeyError): return None
@@ -188,17 +196,18 @@ def read_metrics(log):
     usage = Metrics()
     tools = 0
     outcomes = ToolOutcomes()
-    for line in log.read_text(errors='replace').splitlines():
-        try: e = json.loads(line)
-        except ValueError: continue
-        if not isinstance(e, dict): continue
-        usage.feed(e)
-        if e.get('type') == 'tool_use':
-            tools += 1
-            outcomes.feed(e)
+    with log.open(errors='replace') as stream:
+        for line in stream:
+            try: e = json.loads(line)
+            except ValueError: continue
+            if not isinstance(e, dict): continue
+            usage.feed(e)
+            if e.get('type') == 'tool_use':
+                tools += 1
+                outcomes.feed(e)
     return dict(toolEvents=tools, compactions=usage.compactions, **outcomes.summary(),
                 tokens=usage.totals if usage.steps else None, measuredSteps=usage.steps,
-                lastInputEstimate=usage.current, peakInputEstimate=usage.peak)
+                initialInputEstimate=usage.initial, lastInputEstimate=usage.current, peakInputEstimate=usage.peak)
 
 
 def notify(c, event, message, *, root, plan, planning=False):
@@ -339,7 +348,7 @@ def run_process(cmd, root, log, timeout, idle, context=None, launch_env=None, ac
                     live_metrics.feed(event)
                     if progress and progress.feed(event):
                         atomic(log.with_suffix('.progress.json'), json.dumps(progress.snapshot()))
-                        if progress.steps and progress.steps % 40 == 0:
+                        if progress.steps and progress.steps % progress.interval == 0:
                             live.clear()
                             print(f'[PROGRESS] iterations={progress.steps} repeated reads={progress.repeated}', flush=True)
                     last_activity = time.monotonic()
@@ -536,7 +545,7 @@ def main():
             listing=subprocess.run(['opencode','models'],cwd=root,text=True,capture_output=True,timeout=60)
         if listing.returncode: raise RuntimeError('opencode models failed')
         return {x.strip() for x in listing.stdout.splitlines() if re.fullmatch(r'[^\s/]+/[^\s]+',x.strip())}
-    statefile = runs / 'state.json'  
+    statefile = runs / 'state.json'
     with (runs / 'runner.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if a.command == 'models':
@@ -605,6 +614,15 @@ def main():
             if step is not None and not a.planning and c['qualityGates']['mode'] == 'auto':
                 from quality_discovery import require_fresh_catalog
                 require_fresh_catalog(c['qualityGates'], root)
+            if not a.planning:
+                quality_gates.verify_receipts(runs, state)
+                if c['qualityGates']['mode'] == 'auto':
+                    ids = {x.name[:2] for x in steps}
+                    if steps[-1].read_text().startswith('# Final integration verification'):
+                        ids.discard(steps[-1].name[:2])
+                    for check in c['qualityGates']['checks']:
+                        if check.get('required', True) and set(check.get('steps', [])) - ids:
+                            raise ValueError('Required gate targets absent implementation step: '+check['id'])
             progress()
             if step is None: break
             n = step.name[:2]
@@ -613,6 +631,10 @@ def main():
             executor_models = candidates(c,'executor',a.model,available)
             reviewer_models = candidates(c,'reviewer',a.review_model,available,executor_models[0])
             final_step = step.read_text().startswith('# Final integration verification')
+            if final_step and step != steps[-1] and not a.planning:
+                raise ValueError('Final integration verification must be the last step')
+            run_final = final_step or (step == steps[-1] and not a.planning)
+            stages = [True] if final_step else ([False, True] if run_final else [False])
             labels = role_labels(a.planning, final_step)
             if a.planning and (plan/'REVISION.json').exists(): labels={'executor':'PLAN REVISION','reviewer':'REVISION REVIEWER'}
             prefix = '[PLAN]' if a.planning else f'[{n}/{len(steps):02}]'
@@ -621,6 +643,7 @@ def main():
             # Keep each attempt distinct; resume never trusts stale verdicts.
             previous = state.get('current') or {}
             feedback = previous.get('feedback', '') if previous.get('step') == n else ''
+            state.pop('completedAt', None)
             state['current'] = {'step': n, 'status': 'RUNNING', 'feedback': feedback}; save()
             rules_cfg = c["projectRules"]
             def agent(role, models, prompt):
@@ -639,13 +662,23 @@ def main():
                         target=Path(json.loads((plan/'DRAFT.json').read_text())['path'])
                         diff=attempt/'revision.diff'; atomic(diff,revision_diff(plan/'previous',target))
                         prompt += f'\nRead deterministic revision diff {diff}. Independently verify changed claims and full coverage; do not repeat unchanged audit unless evidence requires it.'
-                prompt += quality_gates.instructions(c["qualityGates"], a.planning, final_step)
+                prompt += quality_gates.instructions(c["qualityGates"], a.planning, run_final)
+                if role == 'executor' and not a.planning:
+                    automatic = [check['argv'] for stage in stages
+                                 for check in quality_gates.selected_checks(c['qualityGates'], n, stage) if check.get('argv')]
+                    if automatic:
+                        gate_plan = attempt/'runner-commands.json'
+                        atomic(gate_plan, json.dumps(automatic, indent=2))
+                        prompt += f'\nСверь команды {gate_plan}. FORGE запустит применимые проверки. Не отмечай их успешными заранее.'
                 manifest_data=role_context(plan,step,role,a.planning,final_step,baseline)
+                manifest_data.update(rules=inventory(entries) if entries is not None else None,
+                                     workload=workload, externalTokens=None, configuredResources=config_counts if role=='executor' else None)
                 atomic(attempt/'context.json',json.dumps(manifest_data,ensure_ascii=False,indent=2))
-                prompt += '\nExact input documents: '+json.dumps(manifest_data['documents'],ensure_ascii=False)+'\nDo not search runner history; read additional source only when required.'
-                prompt += rules_instructions(rules_path, rules_cfg)
-                prompt += f'\nРабочая директория уже является корнем проекта. Используй git status, git diff, git log, git rev-parse HEAD, git ls-files --others --exclude-standard без -C, без конвейеров и перенаправлений. При отказе необязательной команды используй read/glob/grep; при отказе обязательной операции верни BLOCKED. Не изучай внутренности FORGE, конфиги engine или старые логи. Комментарии пользователю на русском.\nЗапиши подробный отчёт в {report}. Последним действием запиши JSON в {verdict} с полями status и summary (оба строки, summary непустая). Затем заверши работу. Не изменяй другие файлы runs и state.json.\n'
-                prompt += '\nКаждые 40 итераций и перед compress кратко обновляй черновик report.md: сделано, доказательства проверок, остаток. Не пиши verdict до завершения. Не перечитывай неизменённые диапазоны без причины.'
+                if not a.planning:
+                    prompt += '\nReference documents: '+json.dumps(manifest_data['documents'][1:],ensure_ascii=False)+'\nDo not search runner history.'
+                prompt += rules_instructions(rules_path, rules_cfg, role)
+                prompt += f'\nРабочая директория уже является корнем проекта. Для дополнительных проверок Git работай без -C, конвейеров и перенаправлений. При отказе необязательной команды используй read/glob/grep; при отказе обязательной операции верни BLOCKED. Не изучай внутренности FORGE, конфиги engine или старые логи. Комментарии пользователю на русском.\nЗапиши подробный отчёт в {report}. Последним действием запиши JSON в {verdict} с полями status и summary (оба строки, summary непустая). Затем заверши работу. Не изменяй другие файлы runs и state.json.\n'
+                prompt += f'\nКаждые {c["recovery"]["progressInterval"]} итераций и перед compress кратко обновляй черновик report.md: сделано, доказательства проверок, остаток. Не пиши verdict до завершения. Не перечитывай неизменённые диапазоны без причины.'
                 if role == 'executor' and not a.planning:
                     prompt += '\nДо дорогих сборок сопоставь требования текущего шага и ARCHITECTURE.md с изменёнными объявлениями и потребителями. Исправь расхождения в рамках шага, запиши результат в отчёт. Выполни все обязательные проверки.'
                 (attempt / 'prompt.md').write_text(prompt)
@@ -658,6 +691,9 @@ def main():
                 fresh = lengths = repairs = 0
                 recovery = ''
                 repair_status = None
+                probed_model = None
+                repair_tree = None
+                repair_paths = [report, verdict]
                 resume_mode = 'initial'
                 progress_file = None
                 prior = previous.get('progressIndex', '')
@@ -691,7 +727,7 @@ def main():
                         message = ORCHESTRATION_NOTICE + '\n\n' + message
                         message += '\nНе используй rm -rf, sudo, git reset --hard, git clean -fd или force push. Для временных файлов используй новую директорию mktemp -d, если разрешено. Для ZIP предпочитай unzip -l или unzip -t. Не обходи запреты через другие инструменты. Запиши обязательные артефакты до итогового сообщения.\n'
                     if not repair_status:
-                        message += '\nЕсли используешь compress, обязательно передай topic — непустую содержательную строку о текущем этапе и сохраняемом контексте. Не вызывай compress без topic. При ошибке аргументов исправь их; не подменяй этим обязательные проверки.\n'
+                        message += '\nДля compress обязателен непустой topic с этапом и сохраняемым контекстом. Исправляй ошибки аргументов, выполняй обязательные проверки.\n'
                         message += '\nПри ошибке edit (oldString not found) перечитай актуальный файл, найди точный фрагмент с пробелами и переносами, повтори edit и проверь результат чтением. Успешная запись другого файла не исправляет исходную ошибку. Не заявляй об исправлении без проверки. Не обходи отказы разрешений.\n'
                     if not repair_status and (a.planning or role == 'reviewer'):
                         from agent_policy import DIAGNOSTIC_NOTICE, tool_inventory
@@ -703,11 +739,10 @@ def main():
                     if a.planning or role == 'reviewer':
                         selected, launch_env = scoped_agent(root, plan, attempt, role, a.planning, final_step, c.get('projectOrchestration',{}))
                     else:
-                        selected = select_agent(root, 'executor', c.get('projectOrchestration',{}))
                         selected, launch_env = executor_prepared
                     if repair_status:
                         from agent_policy import repair_environment
-                        selected, launch_env = repair_environment(root, selected, launch_env, [report, verdict])
+                        selected, launch_env = repair_environment(root, selected, launch_env, repair_paths)
                     if role == 'executor' and not a.planning:
                         policy=json.loads(launch_env.get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{}).get('permission',{})
                         denies={k:([p for p,v in val.items() if v=='deny'] if isinstance(val,dict) else ['*'] if val=='deny' else []) for k,val in policy.items()}
@@ -717,11 +752,15 @@ def main():
                     check_artifact_permissions(root,launch_env,selected,[report,verdict])
                     print(f'[AGENT] requested primary: {selected}', flush=True)
                     wait_seconds = time.monotonic() - wait_started
+                    # Remove stale verdict before retry, retain reports for diagnosis.
+                    if verdict.exists(): verdict.rename(attempt / f'verdict-before-{launch}.json')
+                    if report.exists(): report.rename(attempt / f'report-before-{launch}.md')
                     cached_probe = False
-                    if launch_env and launch == 1:
+                    if launch_env and (launch == 1 or repair_status or model != probed_model or (not a.planning and role == 'executor')):
                         from agent_policy import probe, executor_probe, executor_probe_key
-                        scoped = a.planning or role == 'reviewer'
-                        key = None if scoped else executor_probe_key(root, selected, launch_env, model)
+                        probed_model = model
+                        scoped = a.planning or role == 'reviewer' or bool(repair_status)
+                        key = None if scoped else executor_probe_key(root, selected, launch_env, model, attempt)
                         cached_probe = key is not None and key in successful_probes
                         if not cached_probe:
                             wait_seconds += spacing.before(setting('min_gap'), wait)
@@ -731,9 +770,6 @@ def main():
                                 successful_probes.add(key)
                     wait_seconds += spacing.before(setting('min_gap'), wait)
                     cmd = ['opencode','run','--dir',str(root.resolve()),'--format','json'] + (['--agent',selected] if selected else []) + (['--model',model] if model else []) + (['--session',session] if session else []) + [message]
-                    # Remove stale verdict before retry, retain reports for diagnosis.
-                    if verdict.exists(): verdict.rename(attempt / f'verdict-before-{launch}.json')
-                    if report.exists(): report.rename(attempt / f'report-before-{launch}.md')
                     print(f'{prefix} {labels[role]} — attempt {launch} ({model})', flush=True)
                     log = attempt / f'output-{launch}.log'
                     if role == 'executor' and not repair_status:
@@ -741,13 +777,28 @@ def main():
                     state['current'].update(role=labels[role], model=model, pid=os.getpid(), forgeVersion=VERSION, agentStartedAt=time.time())
                     save()
                     started = time.monotonic()
-                    progress = Progress()
-                    with span("agent"):
-                        rc, found, reason = run_process(cmd, root, log, a.timeout, lambda: setting("idle_timeout"), limits, launch_env, activity_label=f"{prefix} {labels[role]}", progress=progress)
+                    progress = Progress(limits['progressInterval'])
                     progress_file = log.with_suffix('.progress.json')
-                    atomic(progress_file, json.dumps(progress.snapshot()))
+                    try:
+                        with span('agent'):
+                            rc, found, reason = run_process(cmd, root, log, a.timeout, lambda: setting("idle_timeout"), limits, launch_env, activity_label=f"{prefix} {labels[role]}", progress=progress)
+                    except KeyboardInterrupt:
+                        partial = read_metrics(log) if log.is_file() else {}
+                        partial.update(role=role, roleLabel=labels[role], step=n, launch=launch,
+                                       durationSeconds=round(time.monotonic()-started,2), classification='interrupted',
+                                       iterations=progress.steps, repeatedReads=progress.repeated,
+                                       repeatedCommands=progress.repeated_commands, recoveryMode=resume_mode)
+                        atomic(attempt / f'metrics-{launch}.json', json.dumps(partial))
+                        raise
+                    finally:
+                        atomic(progress_file, json.dumps(progress.snapshot()))
                     metrics = read_metrics(log)
-                    metrics.update(iterations=progress.steps, repeatedReads=progress.repeated,
+                    definition = json.loads((launch_env or {}).get('OPENCODE_CONFIG_CONTENT','{}')).get('agent',{}).get(selected,{})
+                    metrics.update(repeatedCommands=progress.repeated_commands,
+                                   iterationsSinceWrite=progress.steps-progress.last_write,
+                                   observedToolSeconds=progress.tool_seconds(),
+                                   agentPromptBytes=len((definition.get('prompt') or '').encode()),
+                                   resumedSession=bool(session), iterations=progress.steps, repeatedReads=progress.repeated,
                                    recoveryMode=resume_mode, probeCacheHit=cached_probe)
                     print(f"[METRICS] {labels[role]} | {duration(time.monotonic()-started)} | peak: {metrics.get('peakInputEstimate')} | tokens: {metrics.get('tokens')} | compactions: {metrics.get('compactions')} | tool errors: {metrics.get('toolErrors')} (recovered: {metrics.get('recoveredToolErrors')}, unresolved/other: {metrics.get('otherToolErrors')})", flush=True)
                     if metrics.get('tokens'):
@@ -757,15 +808,45 @@ def main():
                     atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
                     session = found or session
                     if session: atomic(attempt / 'session.txt', session+'\n')
+                    if repair_tree and bundles.snapshot(root, runs) != repair_tree:
+                        raise RuntimeError('Workspace changed during artifact repair; inspect changes before resume')
                     v, errors = artifact_check(verdict, report, role)
-                    if not errors and repair_status and v['status'] not in (repair_status, 'BLOCKED'):
+                    if role == 'executor' and not a.planning and final_step and not errors and v['status'] == 'DONE' and not bundles.final_report(plan):
+                        errors.append('FINAL_REPORT.md: missing or empty')
+                    if not errors and repair_status and repair_status != 'ASSESS' and v['status'] not in (repair_status, 'BLOCKED'):
                         errors.append('Repair cannot change the prior verdict')
+                    if (not repair_status and errors and isinstance(v, dict) and v.get('status') == 'BLOCKED'):
+                        raise RuntimeError('Agent blocked work: '+str(v.get('summary') or errors))
                     if not errors and repair_status and v['status'] == repair_status:
                         original = json.loads(repair_verdict.read_text())
                         if v['summary'] != original['summary']:
                             v['summary'] = original['summary']
                             atomic(verdict, json.dumps(v, ensure_ascii=False))
+                    if (not errors and repair_status == 'ASSESS' and v['status'] == 'BLOCKED'
+                            and v['summary'].startswith('INCOMPLETE:') and rc == 0 and not reason):
+                        metrics.update(classification='incomplete', finishReason=reason, artifactErrors=errors)
+                        atomic(attempt / f'metrics-{launch}.json', json.dumps(metrics,indent=2))
+                        repair_status = repair_tree = None
+                        repair_paths = [report, verdict]
+                        recovery = 'Заверши только оставшиеся критерии. '+v['summary']
+                        session = None
+                        resume_mode = 'implementation'
+                        immediate = True
+                        repairs += 1
+                        if repairs > limits['artifactRetries']: raise RuntimeError('Incomplete implementation: '+v['summary'])
+                        continue
                     if not errors and rules_cfg["enabled"] and rules_cfg["requireAcknowledgement"] and v["status"] != "BLOCKED" and not acknowledged(report): errors.append("Missing PROJECT_RULES acknowledgement in report")
+                    recoverable = (role == 'executor' and not a.planning and errors and not repair_status
+                                   and reason in ('', 'OPTIONAL_PERMISSION_DENIED', 'generation_length')
+                                   and (rc == 0 or reason == 'generation_length'))
+                    changed_tree = bundles.snapshot(root, runs) if recoverable and baseline else None
+                    metrics['classification'] = bundles.classify(reason, errors, changed_tree and changed_tree != baseline, report, verdict)
+                    if quota_error(reason):
+                        metrics['classification'] = 'quota'
+                    elif reason and metrics['classification'] == 'interrupted_or_provider':
+                        metrics['classification'] = error_kind(reason)
+                    if not errors and not reason and v['status'] in ('BLOCKED','CHANGES_REQUESTED'):
+                        metrics['classification'] = v['status'].lower()
                     metrics.update(artifactErrors=errors, finishReason=reason, recoverySessions=fresh, artifactRecoveries=repairs)
                     atomic(attempt / f'metrics-{launch}.json',json.dumps(metrics,indent=2)+'\n')
                     if reason=='OPTIONAL_PERMISSION_DENIED' and not errors:
@@ -790,16 +871,42 @@ def main():
                         if reason == 'generation_length':
                             lengths += 1
                             recovery = 'Лимит генерации исчерпан. Продолжи с существующих изменений, выполни только оставшиеся критерии и тесты. Не исследуй весь проект заново.'
+                            if role == 'executor' and not a.planning and not repair_status:
+                                remaining = bundles.continuation(attempt, launch, step, progress_file, changed_tree)
+                                recovery += f' Сверь непроверенные критерии {remaining}. Сохрани границы и зависимости этапа.'
                         else:
                             repairs += 1
                             if repairs > limits['artifactRetries']: raise RuntimeError('Artifact recovery limit: '+ '; '.join(errors))
                             recovery = 'Не повторяй запрещённые команды и не обходи ограничения. Используй безопасные разрешённые альтернативы; если обязательная проверка недоступна, сообщи BLOCKED. Восстановление артефактов: '+ '; '.join(errors)+'. Проверь фактическую готовность задачи, не заявляй DONE/APPROVED без доказательств. Создай корректные отчёт и verdict.'
                         mode = recovery_mode(metrics, session, limits, reason, lengths)
                         if not repair_status and errors == ['Missing PROJECT_RULES acknowledgement in report']:
+                            repair_tree = changed_tree
                             repair_status = v['status']
                             repair_report = attempt / f'report-before-{launch+1}.md'
                             repair_verdict = attempt / f'verdict-before-{launch+1}.json'
-                        if repair_status:
+                        if (recoverable and not repair_status and
+                                (changed_tree and changed_tree != baseline or report.is_file() or verdict.is_file()
+                                 or not baseline and progress.changed)):
+                            repair_status = 'ASSESS'
+                            if final_step and not bundles.final_report(plan):
+                                repair_paths = [report, verdict, plan/'FINAL_REPORT.md']
+                            repair_inputs = [str(attempt / f'{p.stem}-before-{launch+1}{p.suffix}') for p in (report, verdict) if p.is_file()]
+                            repair_tree = changed_tree
+                            repair_bundle = bundles.bundle(root, attempt, task_tree if final_step else baseline, changed_tree, step, feedback, repair_inputs)
+                            repair_inputs.append(str(repair_bundle))
+                            if reason == 'generation_length':
+                                repair_inputs.append(str(remaining))
+                        if repair_status == 'ASSESS':
+                            final_instruction = f'Восстанови {repair_paths[-1]} по фактам. ' if len(repair_paths) > 2 else ''
+                            recovery = (f'Проверь только готовность этапа {step} по фактам. Документы {manifest_data["documents"]}. '
+                                        f'{final_instruction}'
+                                        f'Ошибки {errors}. Предыдущие материалы {repair_inputs}. Индекс {progress_file}. '
+                                        f'Запиши доказательства в {report}, затем JSON status и непустой summary в {verdict}. '
+                                        'DONE только при выполнении всех критериев и обязательных проверок. Не выдумывай результаты. '
+                                        'При незавершённой реализации BLOCKED с summary INCOMPLETE: и остатком. При отказе или нехватке доказательств BLOCKED. '
+                                        'Не меняй исходники, не запускай команды.' + rules_instructions(rules_path, rules_cfg, role))
+                            mode = 'fresh'
+                        elif repair_status:
                             recovery = (f'Исправь только отчёт {repair_report} и вердикт {repair_verdict}. '
                                         f'Прочитай реестр {rules_path} и применимые правила. Сохрани доказательства, добавь раздел PROJECT_RULES с прочитанными путями, ограничениями и конфликтами. '
                                         f'Запиши полный отчёт в {report}, затем JSON в {verdict} с исходным статусом {repair_status} и непустым summary. '
@@ -859,13 +966,15 @@ def main():
                     labels={'executor':'PLAN REVISION','reviewer':'REVISION REVIEWER'}
                 common = f'Рабочий каталог: {root}. Прочитай только {step} и указанные там документы. Не изучай служебные файлы FORGE. Не меняй исходники. Используй абсолютные пути. Сохраняй готовые части черновика.'
             try:
+                entries = None
+                workload = bundles.workload(step, folder)
                 rules_path = plan / 'PROJECT_RULES.md'
                 if rules_cfg['enabled']:
                     if rules_cfg['reloadBetweenSteps'] or not rules_path.exists():
                         print("[RULES] Discovering project instructions…", flush=True)
-                        with busy("Discovering project instructions"):
+                        with span('rules'), busy("Discovering project instructions"):
                             entries = discover_rules(root, rules_cfg, task_root(plan)/"rules-cache.json")
-                            rule_snapshot(rules_path, entries, rules_manifest)
+                            publish_registry(rules_path, entries)
                         print(f'[RULES] {len(entries)} instruction files discovered', flush=True)
                         for entry in entries if os.environ.get("FORGE_VERBOSE") == "1" else [e for e in entries if not e["scope"].startswith("conditional")]:
                             path = Path(entry['path'])
@@ -874,19 +983,37 @@ def main():
                             print(f'  {display} ({entry["scope"]})', flush=True)
                         print(f"[RULES] Conditional catalog: {sum(e['scope'].startswith('conditional') for e in entries)}; /rules for details", flush=True)
                 executor_prepared=None
+                config_counts = {}
                 if not a.planning:
                     from agent_policy import executor_launch
                     from orchestration import verify_workspace
                     verify_workspace(root, plan)
                     selected_executor = select_agent(root, 'executor', c.get('projectOrchestration',{}))
-                    executor_prepared=executor_launch(root, selected_executor, c.get('projectOrchestration',{}), executor_approvals)
-                if has_git(root): print("[GIT] Preparing checkpoint… (no input required)", flush=True)
-                with busy("Preparing Git checkpoint"):
-                    baseline = checkpoint(root, folder, runs) if has_git(root) else None
+                    executor_prepared=executor_launch(root, selected_executor, c.get('projectOrchestration',{}), executor_approvals, inventory=config_counts)
+                git_available = has_git(root)
+                if git_available: print("[GIT] Preparing checkpoint… (no input required)", flush=True)
+                with span('checkpoint'), busy("Preparing Git checkpoint"):
+                    baseline = checkpoint(root, folder, runs) if git_available else None
+                first = runs / steps[0].name[:2] / 'baseline-tree.txt'
+                task_tree = first.read_text().strip() if baseline and first.is_file() else None
+                if not a.planning and task_tree:
+                    if state.get('taskBaseline', task_tree) != task_tree:
+                        raise ValueError('Initial Git checkpoint changed. Restore it before resuming.')
+                    state['taskBaseline'] = task_tree
+                elif not a.planning and state.get('taskBaseline'):
+                    raise ValueError('Initial Git checkpoint unavailable. Restore it before resuming.')
+                if not a.planning:
+                    print('[CONTEXT] Original executor retained. OpenCode system, tools and history token shares unknown. See context.json.', flush=True)
                 if os.environ.get('FORGE_VERBOSE') == '1': print(f'[{n}] Git baseline: {baseline}', flush=True)
-                if baseline and not a.planning: common += f'\nСнимок начала этапа: {baseline}. Для изменений этапа используй git diff {baseline} и git ls-files --others --exclude-standard; учитывай новые файлы, не анализируй весь накопленный diff без необходимости. Не меняй Git index.'
+                if baseline and not a.planning:
+                    common += f'\nGit baseline {task_tree if final_step else baseline}. Учитывай новые файлы. Не меняй Git index.'
                 elif not a.planning: common += '\nGit недоступен: проверяй фактические файлы и тесты без Git diff; не инициализируй Git без запроса.'
                 recovered = recover_delegation(folder, previous, n, rules_cfg['enabled'] and rules_cfg['requireAcknowledgement']) if not a.planning else None
+                if workload['priorAttempts'] and not a.planning:
+                    common += f'\nПредыдущая нагрузка {workload}. Раздели остаток на проверяемые части в черновике отчёта, сохрани все критерии и утверждённый план.'
+                review_tree = previous.get('reviewTree') if previous.get('step') == n else None
+                if review_tree:
+                    state['current']['reviewTree'] = review_tree
                 for i in range(1, a.max_reviews+1):
                     notes = [] if a.planning else step_feedback(feedback_path)
                     user_prompt = ''
@@ -894,6 +1021,11 @@ def main():
                         print(f'{prefix} Applying {len(notes)} user feedback message(s)', flush=True)
                         user_prompt = '\nЗамечания пользователя к реализации в порядке поступления:\n' + '\n'.join(f'- {note}' for note in notes)
                         user_prompt += '\nУчти замечания к уже изменённому коду в рамках утверждённой задачи, даже если этот код относится к принятому этапу. Если замечание требует изменить план или выйти за его рамки, верни BLOCKED с объяснением.'
+                    if not a.planning and (feedback or i > 1 or workload['priorAttempts']):
+                        current = bundles.snapshot(root, runs) if baseline else None
+                        change_index = bundles.bundle(root, folder, task_tree if final_step else baseline,
+                                                     current, step, feedback, previous=review_tree)
+                        user_prompt += f'\nПродолжение. Проверь остаток и регрессии по {change_index}. Не повторяй неизменившиеся проверки без причины.'
                     if recovered is not None and not notes:
                         v, report, used_model = recovered
                         used_model = used_model or executor_models[0]
@@ -911,6 +1043,8 @@ def main():
                             )
                         v, report, used_model = agent('executor', executor_models, common + f'\nВыполни только этап {n}, проверь критерии, запусти тесты, обнови PROGRESS.md без ACCEPTED. Предыдущие замечания: {feedback or "нет"}. Допустимые status: DONE, BLOCKED.' + user_prompt)
                     if v['status'] != 'DONE': raise RuntimeError(v['summary'])
+                    if final_step and not a.planning and not bundles.final_report(plan):
+                        raise RuntimeError('Missing FINAL_REPORT.md')
                     if not a.planning and step_feedback(feedback_path) != notes:
                         print(f'{prefix} New user feedback; retrying execution', flush=True)
                         continue
@@ -937,43 +1071,51 @@ def main():
                                 'See VALIDATION.json for parsed statuses.'
                             )
                         validation_prompt = '\nMechanical checks already performed by FORGE: '+json.dumps(evidence,ensure_ascii=True)+'\nDo not repeat file discovery, numbering, audit byte comparison, progress or Git status checks. Null means unavailable, not passed. Independently review semantic coverage, architecture, acceptance criteria and changed factual claims.'
+                    receipts = []
                     gate_failures = []
-                    if not a.planning and c['qualityGates']['mode'] == 'auto' and (c['qualityGates']['checks'] or c['qualityGates'].get('gradleDiscovery')):
-                        from quality_discovery import changed, effective
-
-                        gate_cfg=c['qualityGates']
-                        gaps = []
-
-                        def gate_paths():
-                            if final_step or not baseline:
-                                return changed(root)
-                            with tempfile.TemporaryDirectory() as tmp:
-                                snapshot = checkpoint(root, Path(tmp), runs)
-                            return changed(root, baseline, snapshot)
-
-                        def validator_config(paths):
-                            resolved, uncovered = effective(gate_cfg, root, paths(), final_step)
-                            gaps.extend(uncovered)
-                            return resolved
-
-                        evidence_path, gate_rows = quality_gates.run(
-                            gate_cfg, root, folder / ('quality-' + uuid.uuid4().hex[:12]), n, final_step,
-                            changed_paths=gate_paths,
-                            validators=validator_config if gate_cfg.get('gradleDiscovery') else None,
-                        )
-                        if gaps:
-                            validation_prompt += '\nUncovered automatic Gradle checks (review applicability; not passed): '+json.dumps(gaps,ensure_ascii=False)
-                        gate_failures = quality_gates.failures(gate_rows)
-                        validation_prompt += '\nFORGE quality evidence: '+str(evidence_path)+' '+json.dumps(gate_rows)
-                        print('[QUALITY] '+', '.join(r['id']+': '+r['status'] for r in gate_rows),flush=True)
-                        if any(r['status'] in ('BLOCKED','MANUAL_REQUIRED') for r in gate_failures):
-                            raise RuntimeError('Required quality gate unavailable; see '+str(evidence_path))
+                    validated_tree = None
+                    gate_cfg = c['qualityGates']
+                    if not a.planning and gate_cfg['mode'] == 'auto':
+                        for gate_final in stages:
+                            if not (quality_gates.selected_checks(gate_cfg, n, gate_final)
+                                    or gate_cfg.get('gradleDiscovery') or gate_final and gate_cfg.get('requireFinalValidator')):
+                                continue
+                            with span('qualityGates'):
+                                evidence_path, gate_rows, expected, gaps, validated_tree = quality_gates.run_stage(
+                                    gate_cfg, root, folder / ('quality-' + uuid.uuid4().hex[:12]), n, gate_final,
+                                    task_tree if gate_final else baseline,
+                                    (lambda: bundles.snapshot(root, runs)) if baseline else None)
+                            if gaps:
+                                validation_prompt += '\nUncovered automatic Gradle checks (review applicability; not passed): '+json.dumps(gaps,ensure_ascii=False)
+                            gate_failures = quality_gates.failures(gate_rows)
+                            validation_prompt += '\nFORGE quality evidence: '+str(evidence_path)+' '+json.dumps(
+                                {r['id']: r['status'] for r in gate_rows})
+                            print('[QUALITY] '+', '.join(r['id']+': '+r['status'] for r in gate_rows),flush=True)
+                            if any(r['status'] in ('BLOCKED','MANUAL_REQUIRED') for r in gate_failures):
+                                raise RuntimeError('Required quality gate unavailable; see '+str(evidence_path))
+                            if gate_failures:
+                                feedback = 'Required quality gates failed: '+str(evidence_path)+' '+json.dumps(gate_failures,ensure_ascii=False)
+                                state['current']['feedback']=feedback; save()
+                                break
+                            receipts.append((expected, gate_rows, evidence_path))
                         if gate_failures:
-                            feedback = 'Required quality gates failed: '+str(evidence_path)+' '+json.dumps(gate_failures,ensure_ascii=False)
-                            state['current']['feedback']=feedback; save()
                             continue
+                    if not a.planning and not any(rows for _, rows, _ in receipts):
+                        validation_prompt += '\nNo automated runner checks selected. Independently verify applicability and all mandatory evidence.'
+                        print('[QUALITY] No automated checks selected. Project validation rules still apply.', flush=True)
+                    if not a.planning:
+                        current = validated_tree or (bundles.snapshot(root, runs) if baseline else None)
+                        bundle_path = bundles.bundle(root, folder, task_tree if final_step else baseline,
+                                                     current, step, feedback, [report],
+                                                     [path for _, _, path in receipts], review_tree)
+                        validation_prompt += f'\nСводка и Git diff {bundle_path}. Проверь фактический код и доказательства независимо.'
+                        if review_tree:
+                            validation_prompt += ' Перепроверь замечания и все затронутые критерии, включая потребителей и новые регрессии. Не полагайся на старые выводы.'
+                        review_tree = current
+                        state['current']['reviewTree'] = current
+                        save()
                     review_notes = user_prompt + '\nПроверь, что каждое замечание учтено, прежде чем вернуть APPROVED.' if notes else ''
-                    implementation_checks = '' if a.planning else implementation_review(final_step)
+                    implementation_checks = '' if a.planning else implementation_review(run_final)
                     v, review, _ = agent('reviewer', candidates(c,'reviewer',a.review_model,available,used_model), common + validation_prompt + implementation_checks + f'\nНезависимо проверь фактические результаты, критерии этапа и применимые тесты. Отчёт исполнителя: {report}. Не изменяй код или PROGRESS.md. Допустимые status: APPROVED, CHANGES_REQUESTED, BLOCKED. APPROVED только если все критерии выполнены.' + review_notes)
                     if v['status'] == 'BLOCKED': raise RuntimeError(v['summary'])
                     with nullcontext() if a.planning else feedback_lock(runs):
@@ -984,7 +1126,27 @@ def main():
                             if reviewed_target is not None:
                                 if draft_digest(reviewed_target)!=reviewed_digest: raise RuntimeError('Draft changed during review')
                                 atomic(plan/'REVIEW_DIGEST.json',json.dumps({'sha256':reviewed_digest}))
-                            state['accepted'].append(n); state['current'] = None; save()
+                            if final_step and not a.planning and not bundles.final_report(plan):
+                                raise RuntimeError('Missing FINAL_REPORT.md after review')
+                            if review_tree and bundles.snapshot(root, runs) != review_tree:
+                                raise RuntimeError('Workspace changed during review. Resume for fresh checks.')
+                            if not a.planning and load_config()['qualityGates'] != c['qualityGates']:
+                                raise RuntimeError('Quality configuration changed during step. Resume for fresh checks.')
+                            if a.approval and json.loads((plan/'APPROVAL.json').read_text())['sha256'] != plan_digest(plan):
+                                raise RuntimeError('Plan changed during step. Approval required.')
+                            quality_gates.verify_receipts(runs, state)
+                            accepted_evidence = {}
+                            for expected, rows, path in receipts:
+                                quality_gates.verify_results(expected, rows, path)
+                                accepted_evidence[n+'-'+path.parent.name] = dict(
+                                    step=n, path=str(path.relative_to(runs)), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                            if accepted_evidence:
+                                state.setdefault('qualityEvidence', {}).update(accepted_evidence)
+                            state['accepted'].append(n)
+                            state['current'] = None
+                            if step == steps[-1]:
+                                state['completedAt'] = time.time()
+                            save()
                     if v['status'] == 'APPROVED':
                         progress()
                         print(f'{prefix} ACCEPTED', flush=True); break

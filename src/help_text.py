@@ -32,6 +32,7 @@ QUALITY GATES
 
 ДИАГНОСТИКА
   /doctor [ID]         Окружение; с ID — проверка плана и OpenCode
+  forge stats [ID] --anonymous  Обезличенные метрики JSON без команд и путей
   /stats [ID]          Метрики попыток в JSON
   /logs [ID]           Последние 40 строк последнего лога
   /diff                Git status и статистика diff относительно HEAD

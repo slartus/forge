@@ -20,6 +20,17 @@ def validate(cfg):
         if not isinstance(registry,dict) or not isinstance(registry.get('fingerprint'),str) or not isinstance(registry.get('modules'),dict): raise ValueError('Invalid Gradle discovery catalog')
         for path,tasks in registry['modules'].items():
             if not isinstance(path,str) or not isinstance(tasks,dict) or any(not isinstance(t,str) or not re.fullmatch(r':[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*',t) for t in tasks.values()): raise ValueError('Invalid Gradle catalog task')
+    dependents = cfg.get('dependentModules', {})
+    modules = (registry or {}).get('modules', {})
+    if not isinstance(dependents, dict) or any(
+            key not in modules or not isinstance(values, list)
+            or any(not isinstance(value, str) or value not in modules for value in values)
+            for key, values in dependents.items()):
+        raise ValueError('dependentModules must reference approved catalog modules')
+    if type(cfg.get('requireFinalValidator', False)) is not bool:
+        raise ValueError('Invalid requireFinalValidator flag')
+    if type(cfg.get('batchGradle', False)) is not bool:
+        raise ValueError('Invalid batchGradle flag')
     seen = set()
     for check in cfg['checks']:
         if not isinstance(check, dict): raise ValueError('Invalid quality gate')
@@ -39,6 +50,11 @@ def validate(cfg):
         if not isinstance(check.get('type', 'custom'), str): raise ValueError('Invalid gate type')
         if check.get('kind', 'validator') not in ('fixer', 'validator'):
             raise ValueError('Invalid gate kind')
+        if 'jsonReport' in check:
+            report = check['jsonReport']
+            if (not isinstance(report, str) or not report or report.startswith('/')
+                    or '..' in report.split('/') or '\0' in report or not argv):
+                raise ValueError('Invalid jsonReport')
         patterns = check.get('changedPaths', [])
         if not isinstance(patterns, list) or any(
             not isinstance(pattern, str) or not pattern or '\0' in pattern
@@ -101,7 +117,16 @@ def resolve(check, root, paths):
     return row
 
 
-def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None):
+def report_stamp(path):
+    if not path.exists():
+        return None
+    if not path.is_file() or path.resolve() != path.absolute():
+        raise ValueError('Expected regular report inside project')
+    stat = path.stat()
+    return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None, snapshot=None):
     folder.mkdir(parents=True, exist_ok=False)
     rows = []
     checks = selected_checks(cfg, step, final)
@@ -115,6 +140,8 @@ def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None):
         if row['status'] == 'READY':
             log = folder / (row['id']+'.log'); row['log'] = str(log)
             started = time.monotonic()
+            report = root / check['jsonReport'] if 'jsonReport' in check else None
+            before = report_stamp(report) if report else None
             with log.open('wb') as out:
                 try:
                     p = subprocess.Popen(argv,cwd=root,stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
@@ -129,6 +156,16 @@ def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None):
                         row['status']='BLOCKED'; row['reason']='timeout'
                 except OSError as exc:
                     row['status']='BLOCKED'; row['reason']=str(exc)
+            if report and row['status'] == 'PASSED':
+                try:
+                    if report_stamp(report) == before:
+                        raise ValueError('Report missing or stale')
+                    result = json.loads(report.read_text())
+                    if not isinstance(result, dict) or result.get('passed') is not True:
+                        raise ValueError('Expected passed=true in JSON report')
+                    row['verifiedReport'] = check['jsonReport']
+                except (ValueError, OSError) as exc:
+                    row.update(status='FAILED', reason=str(exc))
             row['durationSeconds']=round(time.monotonic()-started,2)
         return row
 
@@ -138,12 +175,20 @@ def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None):
             if check.get('kind') == 'fixer':
                 rows.append(execute(check, changed_paths))
         if not failures(rows):
+            tree = snapshot() if snapshot else None
             paths = lru_cache(maxsize=1)(changed_paths)
             if validators is not None:
                 checks = selected_checks(validators(paths), step, final)
             for check in checks:
                 if check.get('kind', 'validator') == 'validator':
                     rows.append(execute(check, paths))
+            if tree and any(r['kind']=='validator' and 'log' in r for r in rows) and snapshot() != tree:
+                for row in rows:
+                    if row['kind'] == 'validator' and row['status'] == 'PASSED':
+                        row.update(status='BLOCKED', reason='Workspace changed during validation')
+                raise ValueError('Validator changed workspace. Inspect changes and configure mutating commands as fixers.')
+            if len({r['id'] for r in rows}) != len(rows):
+                raise ValueError('Duplicate gate result')
     finally:
         evidence.write_text(json.dumps(rows, indent=2)+'\n')
     return evidence, rows
@@ -151,3 +196,72 @@ def run(cfg, root, folder, step, final, *, changed_paths=None, validators=None):
 
 def failures(rows):
     return [r for r in rows if r['required'] and r['status'] not in ('PASSED', 'NOT_APPLICABLE')]
+
+
+def verify_results(checks, rows, evidence):
+    """Only explicit path conditions may make a required gate inapplicable."""
+    if json.loads(evidence.read_text()) != rows:
+        raise ValueError('Quality evidence changed: '+str(evidence))
+    actual = {r['id']: r for r in rows}
+    if len(actual) != len(rows):
+        raise ValueError('Duplicate gate result')
+    for check in checks:
+        if not check.get('required', True):
+            continue
+        row = actual.get(check['id'])
+        if row and row.get('required'):
+            if (row['status'] == 'PASSED' and row.get('exitCode') == 0
+                    and row.get('verifiedReport') == check.get('jsonReport')):
+                continue
+            if (row['status'] == 'NOT_APPLICABLE' and check.get('changedPaths')
+                    and (row.get('matchedPaths') == [] or
+                         (CHANGED_FILES in (check.get('argv') or []) and
+                          row.get('reason') == 'No matching files present'))):
+                continue
+        raise ValueError('Missing or unsuccessful required gate: '+check['id'])
+
+
+def verify_receipts(runs, state):
+    import hashlib
+    for receipt in state.get('qualityEvidence', {}).values():
+        step = receipt['step']
+        path = runs / receipt['path']
+        if (step not in state['accepted'] or path.resolve().parent.parent != (runs / step).resolve()
+                or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != receipt['sha256']):
+            raise ValueError('Missing or changed accepted quality evidence for step '+step)
+
+
+def run_stage(cfg, root, folder, step, final, baseline, take_snapshot):
+    """Resolve paths once after fixers, using the same snapshot as the validators."""
+    from quality_discovery import changed, effective
+    expected = selected_checks(cfg, step, final)
+    gaps = []
+    current = None
+
+    def capture():
+        nonlocal current
+        current = take_snapshot()
+        return current
+
+    def paths():
+        if not take_snapshot:
+            return changed(root)
+        if not baseline:
+            raise ValueError('Missing initial Git checkpoint for quality checks')
+        return changed(root, baseline, current or take_snapshot())
+
+    def validators(get_paths):
+        resolved, uncovered = effective(cfg, root, get_paths(), final)
+        gaps.extend(uncovered)
+        expected[:] = selected_checks(resolved, step, final)
+        return resolved
+
+    path, rows = run(cfg, root, folder, step, final, changed_paths=paths,
+                     validators=validators if cfg.get('gradleDiscovery') else None,
+                     snapshot=capture if take_snapshot else None)
+    if not failures(rows):
+        verify_results(expected, rows, path)
+    if final and cfg.get('requireFinalValidator') and not failures(rows):
+        if not any(r['required'] and r['kind']=='validator' and r['status']=='PASSED' for r in rows):
+            raise ValueError('No required final validator ran. Check masks, stages and catalog. See '+str(path))
+    return path, rows, expected, gaps, current
