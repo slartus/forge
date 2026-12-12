@@ -725,7 +725,7 @@ def main():
                     if not repair_status and role == 'executor' and not a.planning:
                         from agent_policy import ORCHESTRATION_NOTICE
                         message = ORCHESTRATION_NOTICE + '\n\n' + message
-                        message += '\nНе используй rm -rf, sudo, git reset --hard, git clean -fd или force push. Для временных файлов используй новую директорию mktemp -d, если разрешено. Для ZIP предпочитай unzip -l или unzip -t. Не обходи запреты через другие инструменты. Запиши обязательные артефакты до итогового сообщения.\n'
+                        message += '\nНе используй rm -rf, sudo, git reset --hard, git clean -fd или force push. Для временных файлов используй новую директорию mktemp -d, если разрешено. Для ZIP используй unzip -l или unzip -t, только если политика разрешает команду. Не обходи запреты через другие инструменты. Запиши обязательные артефакты до итогового сообщения.\n'
                     if not repair_status:
                         message += '\nДля compress обязателен непустой topic с этапом и сохраняемым контекстом. Исправляй ошибки аргументов, выполняй обязательные проверки.\n'
                         message += '\nПри ошибке edit (oldString not found) перечитай актуальный файл, найди точный фрагмент с пробелами и переносами, повтори edit и проверь результат чтением. Успешная запись другого файла не исправляет исходную ошибку. Не заявляй об исправлении без проверки. Не обходи отказы разрешений.\n'

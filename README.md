@@ -170,6 +170,8 @@ Approval and revision confirmation use inline menus, no alternate screen. Arrow 
 - Not implemented: persistent full wall-clock/wait ledger, safe cross-stage checkpoint reuse, test-result reuse, full rule discovery cache, actual provider token comparison, hard context isolation. Revision diff assists independent review but does not guarantee reduced provider input. No live OpenCode tests.
 
 ## v1.9 — scoped planning agents
+Scoped planners and reviewers can list ZIP entries with `unzip -l path/to/archive.zip` and test integrity with `unzip -t path/to/archive.zip`. Use a single path ending in lowercase `.zip` without extra options. Extraction is outside the allowlist. Executor permissions remain separate.
+
 Explicitly opt in per project by adding `"allowScopedAgents": true` inside `projectOrchestration` in `.forge/engine/config.json`. This authorizes primary planning/review agents with edit access only to their attempt artifacts and (planner only) the current draft. No corporate agent files are changed. Runtime configuration is passed via OPENCODE_CONFIG_CONTENT. Existing global/project restrictions must be respected; verify effective OpenCode policy before approving this option. Source execution remains blocked unless an explicit primary executor has `edit: allow`; do not weaken corporate policy to satisfy this check. Actual OpenCode merge semantics and agent identity are not verified by local tests. No silent fallback is requested, but runtime identity verification is not implemented. Existing plan stays unchanged until reviewed replacement is published.
 
 ## v1.9.1 — Unicode permission fix

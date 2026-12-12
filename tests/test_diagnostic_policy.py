@@ -9,6 +9,17 @@ class DiagnosticPolicyTest(unittest.TestCase):
             self.assertTrue(allowed(cmd),cmd)
         for cmd in ('command -v mvn; mvn -v','mvn test','python3 -c x','python3 -m json.tool a b','du -sh . > x','mvn -v && rm x'):
             self.assertFalse(allowed(cmd),cmd)
+    def test_zip_diagnostics(self):
+        rules=scoped_bash({})
+        def allowed(cmd):
+            return [v for k,v in rules.items() if fnmatch.fnmatchcase(cmd,k)][-1]=='allow'
+        for cmd in ('unzip -l /workspace/dist/sample.zip', 'unzip -t dist/sample.zip'):
+            self.assertTrue(allowed(cmd),cmd)
+        for cmd in ('unzip sample.zip', 'unzip -o sample.zip', 'unzip -l -o sample.zip',
+                    'unzip -t sample.zip -d out', 'unzip -l a.zip > b.zip',
+                    'unzip -l a.zip>out.zip', 'unzip -t a.zip && unzip b.zip', 'unzip -l a.zip | cat b.zip'):
+            self.assertFalse(allowed(cmd),cmd)
+
     def test_extensions(self):
         self.assertEqual(scoped_bash({'scopedDiagnosticCommands':['mytool --version']})['mytool --version'],'allow')
         for x in ('python3 *','x; y','x > y'):

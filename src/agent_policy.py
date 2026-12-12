@@ -19,6 +19,7 @@ DIAGNOSTIC_COMMANDS = tuple(f'{prefix} {tool}' for prefix in ('command -v','whic
     'du -sh .','df -h .','stat .','file .',
 )
 DIAGNOSTIC_NOTICE = ('Run diagnostics as separate shell calls, never combine with ;, &&, or pipes. '
+    'For ZIP diagnostics use unzip -l archive.zip or unzip -t archive.zip without extra flags. '
     'Use the supplied tool inventory instead of repeating availability checks. '
     'FORGE validates verdict.json itself; do not invoke python3 -m json.tool. '
     'If optional diagnostics are denied, use native read/glob/grep or report missing evidence; never invent results.')
@@ -29,6 +30,7 @@ def tool_inventory():
 
 SCOPED_BASH = {'*':'deny', **{pattern:'allow' for pattern in (
     'git status*', 'git diff*', 'git log*', 'git rev-parse HEAD',
+    'unzip -l *.zip', 'unzip -t *.zip',
     'git ls-files', 'git ls-files *',
     'git show', 'git show *', 'git rev-parse --show-toplevel',
     'git rev-parse --verify HEAD', 'git diff --name-only*',
@@ -36,6 +38,7 @@ SCOPED_BASH = {'*':'deny', **{pattern:'allow' for pattern in (
     'tail', 'tail *', 'cat', 'cat *', 'test -f *', 'test -d *',
     'test -e *', 'git --version', *DIAGNOSTIC_COMMANDS,
 )}, **{pattern:'deny' for pattern in (
+    'unzip -*>*', 'unzip -* -*', 'unzip -* * -*',
     '* >*', '*>>*', '*<*', '*;*', '*|*', '*&*', '*`*', '*$(*',
     '*\n*', '*--output*', '*--ext-diff*', '*--textconv*',
 )}}
