@@ -84,7 +84,7 @@ def acknowledged(report, entries=None):
         if not isinstance(record.get(field),str) or not record[field].strip():
             return False
     read = record.get('read')
-    required = {e['path'] for e in entries if e['scope'] in ('.','global','as configured','instruction references only')}
+    required = {e['path'] for e in entries if e['scope'] in ('.','global','as configured')}
     known = {e['path']: e['sha256'] for e in entries}
     return (isinstance(read,dict) and required <= read.keys() <= known.keys()
             and all(known[path] == digest for path,digest in read.items()))

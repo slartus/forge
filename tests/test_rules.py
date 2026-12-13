@@ -1,4 +1,4 @@
-import tempfile, unittest
+import tempfile, unittest, json
 from pathlib import Path
 from project_rules import DEFAULT_RULES, discover, instructions, acknowledged
 class RulesTests(unittest.TestCase):
@@ -15,3 +15,14 @@ class RulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'report.md'; p.write_text('done'); self.assertFalse(acknowledged(p)); p.write_text('PROJECT_RULES: AGENTS.md'); self.assertTrue(acknowledged(p))
             self.assertIn('Reviewer',instructions(p,DEFAULT_RULES))
+    def test_ack_instruction_reference_not_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            entries=[
+                {'path':str(root/'AGENTS.md'),'scope':'.','sha256':'aaaa'},
+                {'path':str(root/'opencode.json'),'scope':'instruction references only','sha256':'bbbb'},
+            ]
+            p=root/'report.md'
+            rec={'read':{str(root/'AGENTS.md'):'aaaa'},'constraints':'nonempty','applicability':'scope .','conflicts':[]}
+            p.write_text('PROJECT_RULES: '+json.dumps(rec))
+            self.assertTrue(acknowledged(p,entries))
